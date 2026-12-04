@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: mahl [--build] [--offline | --login] [-- COMMAND [ARG...]]
+
+Run FreeHand (or COMMAND) in the invocation directory using rootless Podman.
+Only that directory is mounted from the host. FreeHand state persists in a
+per-workspace Podman volume; the rest of home is temporary.
+
+  --build     Build even if up to date (otherwise build if missing or changed)
+  --offline   Disable networking and do not start the authentication proxy
+  --login     Run ChatGPT login with a localhost callback relay, without the workspace
+  --help      Show this help
+
+MAHL_IMAGE selects the local image tag (default: localhost/mahl:local).
+MAHL_PROXY_IMAGE selects the proxy tag (default: localhost/mahl-proxy:local).
+Selected image tags are rebuilt automatically when local build sources change.
+MAHL_STATE_VOLUME overrides the per-workspace FreeHand volume name.
+MAHL_SETUP_SCRIPT selects a trusted host shell script to customize the agent image.
+It runs as root at build time (including with --offline), not on the host.
+MAHL_LOGIN_PORT overrides the login callback port (default: 1455).
+Resource limits (agent / proxy defaults):
+  MAHL_[PROXY_]MEMORY     8g / 512m (swap disabled)
+  MAHL_[PROXY_]CPUS       4 / 1
+  MAHL_[PROXY_]PIDS_LIMIT 512 / 128 (processes and threads)
+  MAHL_[PROXY_]TMP_SIZE   2g / 128m
+  MAHL_[PROXY_]HOME_SIZE  256m / 64m
+Use MAHL_MEMORY for the agent, MAHL_PROXY_MEMORY for the proxy,
+and the same naming for the other limits. Login uses the agent limits.
+Memory and tmpfs sizes accept positive integers in bytes, or a k/m/g suffix.
+CPUS accepts decimals with up to three fractional digits (minimum 0.01).
+Cgroup v2 with delegated cpu, memory and pids controllers is required.
+MAHL_AUTH_CONFIG selects an explicit authentication TOML file.
+Without it, online mode uses GitHub and requires GH_TOKEN on the host, for example:
+  ghtkn exec -e GH_TOKEN -- mahl
+Online mode requires host Python 3.11+. Only enabled providers' secrets go to the proxy.
+EOF
+}
+
+build=false
+offline=false
+login=false
+while (($#)); do
+    case "$1" in
+        --build) build=true; shift ;;
+        --offline) offline=true; shift ;;
+        --login) login=true; shift ;;
+        --help|-h) usage; exit 0 ;;
+        --) shift; break ;;
+        *) printf 'Unknown option: %s (put commands after --)\n' "$1" >&2; exit 2 ;;
+    esac
+done
+if "$login" && { "$offline" || (($#)); }; then
+    echo '--login cannot be combined with --offline or a custom command.' >&2
+    exit 2
+fi
+login_port=${MAHL_LOGIN_PORT:-1455}
+if "$login"; then
+    if [[ ! $login_port =~ ^[0-9]{1,5}$ ]] || ((10#$login_port < 1024 || 10#$login_port > 65534)); then
+        echo 'MAHL_LOGIN_PORT must be between 1024 and 65534.' >&2
+        exit 2
+    fi
+    login_port=$((10#$login_port))
+    relay_port=$((login_port + 1))
+fi
+
+command -v podman >/dev/null || { echo 'podman is required.' >&2; exit 1; }
+host_uid=$(id -u)
+host_gid=$(id -g)
+if [[ $host_uid == 0 ]]; then
+    echo 'Run as your ordinary user with rootless Podman, without sudo.' >&2
+    exit 1
+fi
+
+workspace=$(pwd -P)
+launcher_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+image=${MAHL_IMAGE:-localhost/mahl:local}
+proxy_image=${MAHL_PROXY_IMAGE:-localhost/mahl-proxy:local}
+command -v sha256sum >/dev/null || { echo 'sha256sum is required.' >&2; exit 1; }
+if [[ -n ${MAHL_STATE_VOLUME:-} ]]; then
+    state_volume=$MAHL_STATE_VOLUME
+else
+    workspace_hash=$(sha256sum <<< "$workspace")
+    state_volume=mahl-state-${workspace_hash:0:16}
+fi
+if [[ ! $state_volume =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    echo 'MAHL_STATE_VOLUME must be a Podman volume name, not a path.' >&2
+    exit 2
+fi
+
+# Compare directory identity, including HOME reached through a symlink.
+if [[ $workspace == / || $workspace -ef ${HOME:-} ]]; then
+    echo 'Choose a project directory, rather than the filesystem root or your home.' >&2
+    exit 2
+fi
+# Resolve TMPDIR before using it, so a symlink in the workspace cannot redirect
+# the control directory later. Never expose cidfiles or writable proxy state via /work.
+if ! temp_root=$(cd -P -- "${TMPDIR:-/tmp}" >/dev/null && pwd -P); then
+    echo 'TMPDIR must name an accessible directory.' >&2
+    exit 2
+fi
+if [[ $temp_root == "$workspace" || $temp_root == "$workspace/"* ]]; then
+    echo 'TMPDIR must be outside the workspace; choose a separate temporary directory.' >&2
+    exit 2
+fi
+# --mount uses commas as separators; reject ambiguous paths instead of mis-mounting.
+if [[ $workspace == *','* || $workspace == *$'\n'* || $temp_root == *','* || $temp_root == *$'\n'* ]]; then
+    echo 'Workspace and temporary paths containing commas or newlines are not supported.' >&2
+    exit 2
+fi
+
+state=$(mktemp -d "$temp_root/mahl.XXXXXXXX")
+name=${state##*/}
+attach_pid=
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    local role container_name
+    for role in agent proxy; do
+        container_name=$name-$role
+        if [[ -s $state/$role.cid ]]; then
+            podman stop --ignore --time 5 "$container_name" >/dev/null 2>&1 || true
+            if ! podman rm --force --ignore "$container_name" >/dev/null 2>&1; then
+                printf 'Could not remove container %s; inspect it with podman ps -a.\n' "$container_name" >&2
+                if ((status == 0)); then status=1; fi
+            fi
+        fi
+    done
+    if [[ -n $attach_pid ]]; then
+        wait "$attach_pid" 2>/dev/null || true
+    fi
+    # Remove our private tree without following symlinks (including shared itself).
+    # Do not enumerate paths through shared: the proxy can write to that directory.
+    if ! rm -rf --one-file-system -- "$state"; then
+        printf 'Could not remove temporary directory %s.\n' "$state" >&2
+        if ((status == 0)); then status=1; fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Provider definitions select required secrets; never evaluate configuration as shell.
+auth_secret_options=()
+if ! "$offline" && ! "$login"; then
+    command -v python3 >/dev/null || { echo 'Online mode requires Python 3.11+ on the host.' >&2; exit 1; }
+    auth_config_options=()
+    if [[ -v MAHL_AUTH_CONFIG ]]; then
+        auth_config_options+=(--config "$MAHL_AUTH_CONFIG")
+    fi
+    python3 -B "$launcher_dir/container/auth_config.py" --output-dir "$state" "${auth_config_options[@]}"
+    mapfile -t auth_secret_names < "$state/auth-secret-env"
+    for secret_name in "${auth_secret_names[@]}"; do
+        auth_secret_options+=(--env "$secret_name")
+    done
+fi
+
+# Strict syntax prevents values such as 0/-1 (unlimited) and tmpfs option injection.
+# Bounds on digit counts also keep Bash arithmetic within signed 64-bit integers.
+read_size() {
+    local name=$1 default=$2 minimum=$3 value amount unit
+    if [[ -v $name ]]; then value=${!name}; else value=$default; fi
+    if [[ ! $value =~ ^([1-9][0-9]{0,8})([kKmMgG]?)$ ]]; then
+        printf '%s must be a positive integer (up to 9 digits), optionally followed by k, m or g.\n' "$name" >&2
+        exit 2
+    fi
+    amount=${BASH_REMATCH[1]}
+    unit=${BASH_REMATCH[2],,}
+    parsed_size=$((10#$amount))
+    case "$unit" in
+        k) parsed_size=$((parsed_size * 1024)) ;;
+        m) parsed_size=$((parsed_size * 1024 * 1024)) ;;
+        g) parsed_size=$((parsed_size * 1024 * 1024 * 1024)) ;;
+    esac
+    if ((parsed_size < minimum)); then
+        printf '%s must be at least %s bytes.\n' "$name" "$minimum" >&2
+        exit 2
+    fi
+}
+
+resource_options() {
+    local prefix=$1 memory_default=$2 cpu_default=$3 pids_default=$4 tmp_default=$5 home_default=$6
+    local name value memory quota pids tmp home whole fraction
+    read_size "${prefix}MEMORY" "$memory_default" 6291456
+    memory=$parsed_size
+    read_size "${prefix}TMP_SIZE" "$tmp_default" 1
+    tmp=$parsed_size
+    read_size "${prefix}HOME_SIZE" "$home_default" 1
+    home=$parsed_size
+    name=${prefix}CPUS
+    if [[ -v $name ]]; then value=${!name}; else value=$cpu_default; fi
+    if [[ ! $value =~ ^(0|[1-9][0-9]{0,3})([.]([0-9]{1,3}))?$ ]]; then
+        printf '%s must be between 0.01 and 9999.999, with at most three fractional digits.\n' "$name" >&2
+        exit 2
+    fi
+    whole=${BASH_REMATCH[1]}
+    fraction=${BASH_REMATCH[3]}000
+    quota=$(((10#$whole * 1000 + 10#${fraction:0:3}) * 100))
+    if ((quota < 1000)); then
+        printf '%s must be at least 0.01.\n' "$name" >&2
+        exit 2
+    fi
+    name=${prefix}PIDS_LIMIT
+    if [[ -v $name ]]; then value=${!name}; else value=$pids_default; fi
+    if [[ ! $value =~ ^[1-9][0-9]{0,8}$ ]]; then
+        printf '%s must be a positive integer (up to 9 digits).\n' "$name" >&2
+        exit 2
+    fi
+    pids=$value
+    # memory-swap is RAM + swap in Podman; equal to memory means no swap.
+    limits=(
+        --memory "$memory" --memory-swap "$memory"
+        --cpu-period 100000 --cpu-quota "$quota" --pids-limit "$pids"
+        --tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=$tmp"
+        # Podman 4.x rejects uid=/gid= here; U derives them from --user.
+        --tmpfs "/home/agent:rw,nosuid,nodev,mode=0700,U,size=$home"
+        --env "MAHL_EXPECT_MEMORY=$memory"
+        --env "MAHL_EXPECT_CPU_QUOTA=$quota"
+        --env "MAHL_EXPECT_PIDS=$pids"
+    )
+}
+resource_options MAHL_ 8g 4 512 2g 256m
+agent_limits=("${limits[@]}")
+resource_options MAHL_PROXY_ 512m 1 128 128m 64m
+proxy_limits=("${limits[@]}")
+unset limits parsed_size
+
+# Podman can otherwise warn and ignore limits on unsupported rootless setups.
+if ! cgroups=$(podman info --format '{{.Host.CgroupsVersion}} {{range .Host.CgroupControllers}}{{.}} {{end}}'); then
+    echo 'Cannot inspect cgroup support. Check rootless Podman configuration.' >&2
+    exit 1
+fi
+if [[ $cgroups != v2\ * ]]; then
+    echo 'Resource limits require cgroup v2 with delegated cpu, memory and pids controllers.' >&2
+    exit 1
+fi
+for controller in cpu memory pids; do
+    if [[ " $cgroups " != *" $controller "* ]]; then
+        printf 'Resource limits require the delegated %s cgroup controller.\n' "$controller" >&2
+        exit 1
+    fi
+done
+
+# Snapshot once: the fingerprint and both builds consume identical bytes.
+# Input selection and archive normalization belong to the context helper.
+build_context=$state/build-context.tar
+setup_options=()
+if [[ -v MAHL_SETUP_SCRIPT ]]; then
+    setup_options+=("$MAHL_SETUP_SCRIPT")
+fi
+if ! bash "$launcher_dir/bin/mahl-build-context" "$launcher_dir" "${setup_options[@]}" > "$build_context"; then
+    echo 'Cannot fingerprint image sources; refusing to use a possibly stale image.' >&2
+    exit 1
+fi
+if ! source_hash=$(sha256sum < "$build_context"); then
+    echo 'Cannot fingerprint image sources; refusing to use a possibly stale image.' >&2
+    exit 1
+fi
+source_hash=${source_hash%% *}
+fingerprint_label=io.mahl.build-fingerprint
+
+ensure_image() {
+    local tag=$1 target=$2 status actual expected="v2:$2:$source_hash"
+    if ! "$build"; then
+        if podman image exists "$tag"; then
+            # Missing labels are normal for images built by an older wrapper.
+            if actual=$(podman image inspect --format \
+                "{{with .Config.Labels}}{{index . \"$fingerprint_label\"}}{{end}}" "$tag"); then
+                if [[ $actual == "$expected" ]]; then
+                    return
+                fi
+                printf 'Rebuilding %s: image sources changed or fingerprint missing.\n' "$tag" >&2
+            else
+                status=$?
+                echo 'Cannot inspect image fingerprint. Check rootless Podman configuration.' >&2
+                exit "$status"
+            fi
+        else
+            status=$?
+            if ((status != 1)); then
+                echo 'Cannot inspect the image. Check rootless Podman configuration.' >&2
+                exit "$status"
+            fi
+        fi
+    fi
+    podman build --tag "$tag" --target "$target" \
+        --label "$fingerprint_label=$expected" --file Dockerfile - < "$build_context"
+}
+ensure_image "$image" agent
+if ! "$offline" && ! "$login"; then
+    ensure_image "$proxy_image" proxy
+fi
+
+common=(
+    --pull never
+    --runtime crun
+    --userns keep-id --user "$host_uid:$host_gid"
+    --pid private --ipc private --uts private --cgroupns private
+    --cap-drop all --security-opt no-new-privileges
+    --init --read-only --read-only-tmpfs=false
+    --http-proxy=false
+    --env HOME=/home/agent --env FREEHAND_HOME=/home/agent/.freehand
+)
+options=(
+    "${common[@]}" "${agent_limits[@]}" --name "$name-agent" --cidfile "$state/agent.cid"
+    --mount "type=volume,src=$state_volume,dst=/home/agent/.freehand,U=true"
+    --group-add keep-groups
+    --env "TERM=${TERM:-xterm-256color}"
+    --interactive
+)
+if "$login"; then
+    options+=(
+        --workdir /tmp --network slirp4netns:allow_host_loopback=false
+        --publish "127.0.0.1:$login_port:$relay_port"
+        --env "MAHL_LOGIN_PORT=$login_port"
+        --entrypoint python
+    )
+    set -- /opt/mahl/login.py
+else
+    options+=(--workdir /work --mount "type=bind,src=$workspace,dst=/work" --network none)
+fi
+if ! "$offline" && ! "$login"; then
+    mkdir -- "$state/shared"
+    chmod 700 -- "$state/shared"
+    podman run --detach "${common[@]}" "${proxy_limits[@]}" \
+        --name "$name-proxy" --cidfile "$state/proxy.cid" \
+        --network slirp4netns:allow_host_loopback=false \
+        --mount "type=bind,src=$state/shared,dst=/run/mahl-proxy" \
+        --mount "type=bind,src=$state/auth-plan.json,dst=/run/mahl-auth.json,ro" \
+        --env MAHL_AUTH_PLAN=/run/mahl-auth.json \
+        "${auth_secret_options[@]}" "$proxy_image" >/dev/null
+    ready=false
+    for ((attempt=0; attempt<300; attempt++)); do
+        if [[ -f $state/shared/ready && -f $state/shared/ca.pem && -f $state/shared/client.json ]]; then
+            ready=true
+            break
+        fi
+        sleep 0.1
+    done
+    if ! "$ready"; then
+        echo 'Authentication proxy did not become ready within 30 seconds.' >&2
+        exit 1
+    fi
+    options+=(--mount "type=bind,src=$state/shared,dst=/run/mahl-proxy,ro")
+fi
+if [[ -t 0 && -t 1 ]]; then
+    options+=(--tty)
+fi
+
+podman create "${options[@]}" "$image" "$@" >/dev/null
+
+# Explicit stdin keeps headless pipes working when the attach client is backgrounded.
+# Waiting on it lets Bash handle a signal to the wrapper immediately.
+podman start --attach --interactive --sig-proxy=true "$name-agent" <&0 &
+attach_pid=$!
+status=0
+wait "$attach_pid" || status=$?
+attach_pid=
+exit "$status"

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Emit the exact build context as a reproducible tar archive on stdout.
+# This is the only place that selects build inputs. The caller hashes these
+# bytes and sends the SAME archive to Podman, never the live source directory.
+# Include the whole container tree so packages and non-Python assets need no
+# separate fingerprint or ignore-list changes.
+if (($# < 1 || $# > 2)); then
+    echo 'Usage: mahl-build-context SOURCE_DIRECTORY [SETUP_SCRIPT]' >&2
+    exit 2
+fi
+# Resolve an explicitly selected script before changing directories. Never
+# discover executable setup code from the (possibly untrusted) workspace.
+helper=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")
+setup_script=
+if (($# == 2)); then
+    if [[ ! -f $2 || ! -r $2 ]]; then
+        echo 'MAHL_SETUP_SCRIPT must name a readable regular file.' >&2
+        exit 2
+    fi
+    setup_script=$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")
+fi
+cd -- "$1"
+# Do not let host tar defaults alter input selection or reproducibility.
+unset TAR_OPTIONS
+export LC_ALL=C
+custom_inputs=()
+if [[ -n $setup_script ]]; then
+    snapshot=$(mktemp -d)
+    trap 'rm -rf -- "$snapshot"' EXIT
+    # Preserve the exact base input selection, including modes and symlinks.
+    # Do not expose the script's parent directory or any host build secrets.
+    bash "$helper" "$PWD" | tar --extract --file=- --directory="$snapshot"
+    cp -L -- "$setup_script" "$snapshot/mahl-setup.sh"
+    chmod 644 "$snapshot/mahl-setup.sh"
+    chmod u+w "$snapshot/Dockerfile"
+    cat >> "$snapshot/Dockerfile" <<'EOF'
+
+# Explicit, trusted host customization; only the agent target runs this.
+USER root
+COPY mahl-setup.sh /opt/mahl-setup.sh
+RUN /bin/sh /opt/mahl-setup.sh
+USER 1000:1000
+EOF
+    cd -- "$snapshot"
+    custom_inputs=(mahl-setup.sh)
+fi
+tar --create --file=- --format=gnu --sort=name \
+    --mtime=@0 --owner=0 --group=0 --numeric-owner --hard-dereference \
+    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+    -- Dockerfile container "${custom_inputs[@]}"

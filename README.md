@@ -1,0 +1,208 @@
+# mahl (mahlstick)
+
+A rootless Podman wrapper for FreeHand or a custom command. It mounts only the
+current project directory at `/work`, keeps FreeHand state in a per-project
+volume, and routes online traffic through a separate authentication proxy.
+
+## Requirements
+
+- Linux with **local rootless Podman**, configured user namespaces, and
+  `newuidmap` / `newgidmap`. Run as your regular user, without `sudo`.
+- `crun`, `slirp4netns`, and Podman's init helper (`catatonit`).
+- cgroup v2 with delegated `cpu`, `memory`, and `pids` controllers, including
+  `memory.swap.max` support. Startup fails if limits cannot be enforced.
+- Bash, GNU tar, and coreutils (`sha256sum`, etc.).
+- Host Python **3.11+** for online mode; no host Python packages are needed.
+- Internet access for image builds. Remote Podman and automatic SELinux bind-mount
+  relabeling are not supported.
+
+## Usage
+
+Keep the repository together and add its `bin` directory to `PATH`:
+
+```bash
+export PATH="/absolute/path/to/mahl/bin:$PATH"
+cd /path/to/project
+mahl --offline -- bash                  # Local shell, no runtime networking
+mahl --login                            # Save ChatGPT login for this project
+```
+
+For online mode, provide `GH_TOKEN` in the host environment, then run `mahl`.
+If you use `ghtkn`, authenticate with `ghtkn auth` first:
+
+```bash
+ghtkn exec -e GH_TOKEN -- mahl
+ghtkn exec -e GH_TOKEN -- mahl -- freehand -p 'Explain this repository'
+ghtkn exec -e GH_TOKEN -- mahl -- git ls-remote git@github.com:OWNER/REPO.git
+```
+
+`ghtkn` is optional; an existing exported `GH_TOKEN` works too. FreeHand's model
+credentials are separate: use `mahl --login` for ChatGPT authentication.
+
+```text
+mahl [--build] [--offline | --login] [-- COMMAND [ARG...]]
+```
+
+| Option | Purpose |
+|---|---|
+| `--build` | Force a build, even if images are up to date; build cache still applies. |
+| `--offline` | Disable runtime networking and skip the proxy; no service token needed. |
+| `--login` | Run ChatGPT login with a host-local callback; no workspace mount or service token needed. |
+| `--help`, `-h` | Show help. |
+| `-- COMMAND [ARG...]` | Run a custom command instead of `freehand`. |
+
+`--login` cannot be combined with `--offline` or a custom command. Open the printed
+login URL in a browser on the same host (or WSL2 with localhost forwarding).
+The callback defaults to `127.0.0.1:1455`; remote browsers need port forwarding.
+
+Images build automatically when missing or when `Dockerfile` / `container/`
+changes. Use `MAHL_SETUP_SCRIPT` (below) to add tools without editing this repository,
+or edit `Dockerfile` to update pinned dependencies. Builds may
+use the network **even with `--offline`**. Custom image tags are also rebuilt from
+local sources when their fingerprint differs.
+
+## Custom tools and settings
+
+Set `MAHL_SETUP_SCRIPT` on the host to explicitly select a shell script. It runs
+with `/bin/sh` as **root during the agent image build**, not on the host or at
+container startup. For example, create `~/.config/mahl/setup.sh`:
+
+```sh
+set -eu
+apt-get update
+apt-get install -y --no-install-recommends tree unzip
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+
+# Install system-wide defaults, not files under the temporary agent home.
+cat > /etc/gitconfig <<'EOF'
+[init]
+    defaultBranch = main
+EOF
+```
+
+Then select it whenever you run mahl:
+
+```bash
+export MAHL_SETUP_SCRIPT="$HOME/.config/mahl/setup.sh"
+mahl --offline -- tree --version
+# Online use is unchanged:
+ghtkn exec -e GH_TOKEN -- mahl
+```
+
+- The script need not be executable. Relative paths resolve from the invocation
+  directory. A missing, unreadable, or empty path stops startup.
+- Script contents are included in the image fingerprint. The first use and any
+  content change trigger a build; unchanged inputs reuse the image. Unsetting the
+  variable returns to the standard image, rebuilding it if needed. `--build`
+  still forces a build using Podman's cache, not a fresh package download.
+- Only the selected file is added as `/opt/mahl-setup.sh`; sibling files are not
+  build inputs. Use inline configuration (as above) or download public assets in
+  the script. The workspace and the host home are not mounted into the build.
+- Install into system paths such as `/usr/local` and `/etc`. `/home/agent` and
+  `/tmp` are replaced with temporary mounts at runtime; `.freehand` has its own
+  persistent volume. Runtime remains unprivileged with a read-only root.
+- Customization runs only in the agent target, not the authentication proxy.
+  Both images share a source fingerprint, so a script change can also trigger a
+  proxy rebuild, but does not run the script there.
+- **Only select scripts you trust.** No project setup script is auto-discovered.
+  Build instructions can use the network, even with `--offline`. The script and
+  its output become image contents: do not put tokens or other secrets in them.
+  Runtime service tokens are not supplied to the setup script.
+
+This makes declared tools and settings available on subsequent runs; it does
+not save arbitrary changes made inside a running container.
+
+## Environment variables
+
+Set these on the **host** before starting `mahl`.
+
+| Variable | Default / purpose |
+|---|---|
+| `MAHL_IMAGE` | Agent image tag: `localhost/mahl:local`. |
+| `MAHL_PROXY_IMAGE` | Proxy image tag: `localhost/mahl-proxy:local`. |
+| `MAHL_SETUP_SCRIPT` | Optional trusted host shell script for build-time tools and system settings. |
+| `MAHL_STATE_VOLUME` | Override `mahl-state-<workspace-path-hash>` with a Podman volume name, not a path. |
+| `MAHL_LOGIN_PORT` | Login callback port: `1455` (range `1024`–`65534`; the next port is used inside the container for the relay). |
+| `MAHL_AUTH_CONFIG` | Explicit authentication TOML file; replaces the default GitHub configuration. |
+| `GH_TOKEN` | Required for default online GitHub authentication; passed only to the proxy. |
+| `TMPDIR` | Temporary control directory parent: `/tmp`. Must exist outside the workspace. |
+
+### Resource limits
+
+| Agent / login variable | Default | Proxy variable | Default |
+|---|---:|---|---:|
+| `MAHL_MEMORY` | `8g` | `MAHL_PROXY_MEMORY` | `512m` |
+| `MAHL_CPUS` | `4` | `MAHL_PROXY_CPUS` | `1` |
+| `MAHL_PIDS_LIMIT` | `512` | `MAHL_PROXY_PIDS_LIMIT` | `128` |
+| `MAHL_TMP_SIZE` | `2g` | `MAHL_PROXY_TMP_SIZE` | `128m` |
+| `MAHL_HOME_SIZE` | `256m` | `MAHL_PROXY_HOME_SIZE` | `64m` |
+
+```bash
+MAHL_MEMORY=12g MAHL_CPUS=6 MAHL_PROXY_MEMORY=768m \
+  ghtkn exec -e GH_TOKEN -- mahl
+```
+
+Sizes accept positive integer bytes or binary `k` / `m` / `g` suffixes
+(case-insensitive); memory must be at least 6 MiB. CPU values range from `0.01` to
+`9999.999`, with up to three decimal places. PID limits are positive integers and
+include threads. Empty values, zero, and unlimited settings are rejected.
+
+Limits apply per runtime container, not to builds or disk usage. Swap is disabled;
+tmpfs usage counts toward the memory limit. Login uses agent limits.
+
+## Authentication configuration
+
+Built-in providers are `github` (default token: `GH_TOKEN`) and `gitlab`
+(`GITLAB_TOKEN`). To replace the default GitHub-only setup, create a host-side file:
+
+```toml
+[auth.github]
+provider = "github"
+
+[auth.gitlab]
+provider = "gitlab"
+token_env = "GITLAB_TOKEN"
+```
+
+```bash
+# Export the selected providers' tokens on the host first.
+MAHL_AUTH_CONFIG="$HOME/.config/mahl/auth.toml" mahl
+```
+
+Use environment variable **names**, not token values, in the file. For self-hosted
+services, set both `web_origin` and `api_origin` to HTTPS URLs. Multiple instances
+are allowed, but their host/port pairs must not overlap. An empty `[auth]` table
+provides proxy access without authentication injection. Offline and login modes
+ignore this file.
+
+Real service tokens stay in the proxy; the agent receives dummy tokens and a
+public CA certificate. The proxy injects credentials only into matching API and
+Git HTTPS requests, and rewrites supported SSH Git URLs to HTTPS on the agent.
+Permissions come from the token: this is **not** a read-only or destination-allowlist
+proxy. Use narrowly scoped tokens and restart `mahl` after refreshing them.
+
+## State and isolation
+
+- The project is mounted **read/write**; project secrets are visible to the agent.
+  Use a disposable copy when needed. Starting from `/` or your home is rejected.
+- FreeHand settings, login credentials, and sessions persist at
+  `/home/agent/.freehand` in the project volume, separate from host FreeHand state.
+  Model credentials are readable by the agent. Moving the project changes its
+  default volume; use `MAHL_STATE_VOLUME` for a fixed name.
+- The host home, SSH agent, and host process tree are not exposed. The container
+  root is read-only; the rest of its home and `/tmp` are temporary. Containers share
+  the host kernel: this is not VM-level isolation.
+- Containers are removed on normal exit and handled signals; volumes remain.
+  After a crash or `SIGKILL`, inspect `podman ps -a` and remove leftover `mahl.*`
+  containers with `podman rm -f NAME`.
+
+## Tests
+
+```bash
+bash -n bin/mahl bin/mahl-build-context
+python3 -B -m unittest discover -s tests -v
+```
+
+Wrapper tests mock Podman. Proxy adapter/TLS tests require mitmproxy (and curl for
+TLS tests); otherwise they are skipped. Real Podman startup is a separate check.
