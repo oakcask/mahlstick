@@ -38,7 +38,9 @@ if args[:2] == ["image", "inspect"]:
     proxy_tag = os.environ.get("MAHL_PROXY_IMAGE", "localhost/mahl-proxy:local")
     target = "proxy" if args[-1] == proxy_tag else "agent"
     default = "v2:" + target + ":" + os.environ["MAHL_TEST_SOURCE_HASH"]
-    print(os.environ.get("MAHL_TEST_LABEL", labels.get(args[-1], default)))
+    key = args[args.index("--format") + 1].split('"')[1]
+    image_labels = labels.get(args[-1], {"io.github.oakcask.mahlstick.build-fingerprint": default})
+    print(os.environ.get("MAHL_TEST_LABEL", image_labels.get(key, "")))
 if args[0] == "build":
     target = args[args.index("--target") + 1]
     context = sys.stdin.buffer.read()
@@ -50,7 +52,8 @@ if args[0] == "build":
         sys.exit(status)
     images = Path(os.environ["MAHL_TEST_IMAGES"])
     labels = json.loads(images.read_text()) if images.exists() else {}
-    labels[args[args.index("--tag") + 1]] = args[args.index("--label") + 1].split("=", 1)[1]
+    key, value = args[args.index("--label") + 1].split("=", 1)
+    labels[args[args.index("--tag") + 1]] = {key: value}
     images.write_text(json.dumps(labels))
 if args[0] == "create":
     if os.environ.get("MAHL_TEST_CREATE_FAIL"):
@@ -329,7 +332,27 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.builds(), [])
         inspections = [call for call in self.calls() if call[:2] == ["image", "inspect"]]
         self.assertEqual(len(inspections), 2)
-        self.assertTrue(all("io.mahl.build-fingerprint" in call[3] for call in inspections))
+        self.assertTrue(all("io.github.oakcask.mahlstick.build-fingerprint" in call[3] for call in inspections))
+
+    def test_legacy_label_rebuilds_once_then_reuses_both_targets(self):
+        Path(self.env["MAHL_TEST_IMAGES"]).write_text(json.dumps({
+            f"localhost/mahl{suffix}:local": {
+                "io.mahl.build-fingerprint": f"v2:{target}:{self.source_hash()}",
+            }
+            for suffix, target in (("", "agent"), ("-proxy", "proxy"))
+        }))
+        for attempt in range(2):
+            self.log.unlink(missing_ok=True)
+            result = self.run_mahl(online=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(self.builds()), 2 if attempt == 0 else 0)
+            for call in self.builds():
+                target = call[call.index("--target") + 1]
+                self.assertIn(
+                    f"io.github.oakcask.mahlstick.build-fingerprint=v2:{target}:{self.source_hash()}",
+                    call,
+                )
+            self.assert_clean()
 
     def test_missing_or_stale_fingerprint_rebuilds_both_targets(self):
         for label in ("", "old-version", "v1:agent:" + self.source_hash()):
@@ -342,7 +365,7 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual([call[call.index("--target") + 1] for call in builds], ["agent", "proxy"])
                 for call in builds:
                     target = call[call.index("--target") + 1]
-                    self.assertIn(f"io.mahl.build-fingerprint=v2:{target}:{self.source_hash()}", call)
+                    self.assertIn(f"io.github.oakcask.mahlstick.build-fingerprint=v2:{target}:{self.source_hash()}", call)
                 self.assert_clean()
 
     def test_changed_sources_rebuild_once_then_reuse(self):
@@ -416,7 +439,7 @@ class WrapperTests(unittest.TestCase):
         for call, context in zip(self.builds(), contexts):
             target = call[call.index("--target") + 1]
             digest = hashlib.sha256(context).hexdigest()
-            self.assertIn(f"io.mahl.build-fingerprint=v2:{target}:{digest}", call)
+            self.assertIn(f"io.github.oakcask.mahlstick.build-fingerprint=v2:{target}:{digest}", call)
         with tarfile.open(self.contexts / "agent.tar") as context:
             self.assertEqual(context.extractfile("container/agent.py").read(), original)
             self.assertNotIn("bin", context.getnames())

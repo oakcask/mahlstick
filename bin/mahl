@@ -269,7 +269,7 @@ if ! source_hash=$(sha256sum < "$build_context"); then
     exit 1
 fi
 source_hash=${source_hash%% *}
-fingerprint_label=io.mahl.build-fingerprint
+fingerprint_label=io.github.oakcask.mahlstick.build-fingerprint
 
 ensure_image() {
     local tag=$1 target=$2 status actual expected="v2:$2:$source_hash"
