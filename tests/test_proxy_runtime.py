@@ -1,6 +1,7 @@
 """Startup publishes only public client data and keeps secrets out of relays."""
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,23 @@ sys.path.remove(str(CONTAINER))
 
 
 class ProxyRuntimeTests(unittest.TestCase):
+    def test_tracebacks_require_synthetic_credentials(self):
+        for mode, token, traceback_expected in (("0", "private-token", False),
+                                                 ("1", "private-token", False),
+                                                 ("1", "mahl-diagnostic", True)):
+            with self.subTest(mode=mode, token=token):
+                output = io.StringIO()
+                with patch.dict(os.environ, {"GH_TOKEN": token, "MAHL_PROXY_DIAGNOSTICS": mode}, clear=True), \
+                        patch.object(proxy, "main", side_effect=RuntimeError("startup detail")) as main, \
+                        patch.object(proxy.sys, "stderr", output):
+                    self.assertEqual(proxy.run(), 1)
+                self.assertEqual("Traceback" in output.getvalue(), traceback_expected)
+                self.assertNotIn("private-token", output.getvalue())
+                if mode == "1" and token == "private-token":
+                    main.assert_not_called()
+                else:
+                    main.assert_called_once_with(diagnostics=traceback_expected)
+
     def test_only_mitmdump_inherits_secrets_and_ready_requires_addon(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -34,7 +52,7 @@ class ProxyRuntimeTests(unittest.TestCase):
 
             def start(command, **kwargs):
                 captures.append((command, kwargs, dict(os.environ)))
-                if command[0] == "mitmdump":
+                if Path(command[1]).name == "auth_proxy.py":
                     (confdir / "mitmproxy-ca-cert.pem").write_text("public CA")
                     Path(kwargs["env"]["MAHL_AUTH_READY"]).touch()
 
@@ -55,6 +73,7 @@ class ProxyRuntimeTests(unittest.TestCase):
             self.assertNotIn("LAB_TOKEN", json.loads(public)["env"])
             self.assertEqual(json.loads(public)["env"]["GITLAB_TOKEN"], "glpat-mahl_placeholder")
             self.assertTrue((shared / "ready").is_file())
+            self.assertEqual((shared / "startup-stage").read_text(), "client-config\n")
             supervisor.close.assert_called_once()
 
     def test_no_ready_without_successful_addon_initialization(self):
@@ -73,8 +92,18 @@ class ProxyRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Proxy startup timed out"):
                     proxy.main(shared, confdir)
             self.assertFalse((shared / "ready").exists())
+            self.assertEqual((shared / "startup-stage").read_text(), "mitmdump\n")
             self.assertEqual(supervisor.start.call_count, 1)
             supervisor.close.assert_called_once()
+
+    def test_resource_check_failure_publishes_stage_without_exception_details(self):
+        with tempfile.TemporaryDirectory() as root:
+            shared = Path(root)
+            with patch.object(proxy, "Supervisor", side_effect=RuntimeError("private details")):
+                with self.assertRaises(RuntimeError):
+                    proxy.main(shared, shared / "mitmproxy")
+            self.assertEqual((shared / "startup-stage").read_text(), "resource-limits\n")
+            self.assertFalse((shared / "ready").exists())
 
 
 if __name__ == "__main__":

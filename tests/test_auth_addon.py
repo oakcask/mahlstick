@@ -25,10 +25,11 @@ class AuthAddonTests(unittest.TestCase):
             "mahl_auth_addon", CONTAINER / "auth_addon.py"
         )
         module = importlib.util.module_from_spec(spec)
-        with patch.dict(os.environ, {"GH_TOKEN": "synthetic-test-token"}, clear=True):
+        with patch.dict(os.environ, {}, clear=True):
             spec.loader.exec_module(module)
         self.module = module
-        self.addon = module.addons[0]
+        with patch.dict(os.environ, {"GH_TOKEN": "synthetic-test-token"}, clear=True):
+            self.addon = module.from_environment()
 
     def flow(self, url, upstream=None):
         request = http.Request.make("GET", url)

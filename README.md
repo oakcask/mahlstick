@@ -197,6 +197,26 @@ proxy. Use narrowly scoped tokens and restart `mahl` after refreshing them.
   After a crash or `SIGKILL`, inspect `podman ps -a` and remove leftover `mahl.*`
   containers with `podman rm -f NAME`.
 
+## Startup troubleshooting
+
+If the authentication proxy cannot start, mahl reports early container exits,
+the exit code, and the last startup stage when available. An out-of-memory exit
+also suggests increasing `MAHL_PROXY_MEMORY`. A container that is still running
+without becoming ready times out after 30 seconds. Raw proxy logs are not printed,
+because they may contain credentials or request details.
+
+To print startup logs under the wrapper's actual runtime settings, use synthetic
+credentials with diagnostic mode:
+
+```bash
+GH_TOKEN=mahl-diagnostic MAHL_PROXY_DIAGNOSTICS=1 ./bin/mahl
+```
+
+This exits after the startup check without launching the agent. Every enabled
+provider's token must be the literal `mahl-diagnostic`; real credentials are
+rejected before any container starts. Custom authentication configurations need
+the same dummy value for each selected token environment variable.
+
 ## Tests
 
 ```bash

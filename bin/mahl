@@ -36,6 +36,8 @@ MAHL_AUTH_CONFIG selects an explicit authentication TOML file.
 Without it, online mode uses GitHub and requires GH_TOKEN on the host, for example:
   ghtkn exec -e GH_TOKEN -- mahl
 Online mode requires host Python 3.11+. Only enabled providers' secrets go to the proxy.
+MAHL_PROXY_DIAGNOSTICS=1 tests proxy startup without launching the agent and prints
+proxy logs. Every enabled provider token must be the literal mahl-diagnostic.
 EOF
 }
 
@@ -157,6 +159,10 @@ if ! "$offline" && ! "$login"; then
     python3 -B "$launcher_dir/container/auth_config.py" --output-dir "$state" "${auth_config_options[@]}"
     mapfile -t auth_secret_names < "$state/auth-secret-env"
     for secret_name in "${auth_secret_names[@]}"; do
+        if [[ ${MAHL_PROXY_DIAGNOSTICS:-} == 1 && ${!secret_name} != mahl-diagnostic ]]; then
+            echo 'Proxy diagnostics require every enabled provider token to be the literal mahl-diagnostic.' >&2
+            exit 2
+        fi
         auth_secret_options+=(--env "$secret_name")
     done
 fi
@@ -334,17 +340,66 @@ if ! "$offline" && ! "$login"; then
         --mount "type=bind,src=$state/shared,dst=/run/mahl-proxy" \
         --mount "type=bind,src=$state/auth-plan.json,dst=/run/mahl-auth.json,ro" \
         --env MAHL_AUTH_PLAN=/run/mahl-auth.json \
+        --env "MAHL_PROXY_DIAGNOSTICS=${MAHL_PROXY_DIAGNOSTICS:-0}" \
         "${auth_secret_options[@]}" "$proxy_image" >/dev/null
     ready=false
+    proxy_state=
     for ((attempt=0; attempt<300; attempt++)); do
+        # Detached containers can exit long before the readiness deadline.
+        if ((attempt % 10 == 0)); then
+            if ! proxy_state=$(podman inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$name-proxy"); then
+                echo 'Cannot inspect authentication proxy startup.' >&2
+                exit 1
+            fi
+            if [[ $proxy_state != running\ * ]]; then
+                break
+            fi
+        fi
         if [[ -f $state/shared/ready && -f $state/shared/ca.pem && -f $state/shared/client.json ]]; then
             ready=true
             break
         fi
         sleep 0.1
     done
+    if [[ ${MAHL_PROXY_DIAGNOSTICS:-} == 1 ]]; then
+        # Diagnostics only accept synthetic credentials, and no agent has run.
+        podman logs "$name-proxy" >&2 || true
+        for marker in ca.pem client.json ready; do
+            if [[ -f $state/shared/$marker ]]; then
+                printf 'Proxy diagnostic: %s is present.\n' "$marker" >&2
+            else
+                printf 'Proxy diagnostic: %s is missing.\n' "$marker" >&2
+            fi
+        done
+        if "$ready"; then
+            echo 'Authentication proxy diagnostic startup succeeded.' >&2
+            exit 0
+        fi
+    fi
     if ! "$ready"; then
-        echo 'Authentication proxy did not become ready within 30 seconds.' >&2
+        if [[ $proxy_state == running\ * ]]; then
+            echo 'Authentication proxy did not become ready within 30 seconds.' >&2
+        else
+            echo 'Authentication proxy exited before becoming ready.' >&2
+            if [[ $proxy_state =~ ^[a-z]+\ ([0-9]+)\ (true|false)$ ]]; then
+                printf 'Authentication proxy exit code: %s.\n' "${BASH_REMATCH[1]}" >&2
+            fi
+        fi
+        if [[ $proxy_state == *' true' ]]; then
+            echo 'Authentication proxy was killed by its memory limit; increase MAHL_PROXY_MEMORY.' >&2
+        fi
+        startup_stage=
+        if [[ -f $state/shared/startup-stage ]]; then
+            IFS= read -r -n 64 startup_stage < "$state/shared/startup-stage" || true
+        fi
+        # Do not print raw container logs or untrusted error text containing secrets.
+        case "$startup_stage" in
+            resource-limits) echo 'Failed while verifying container resource limits; check cgroup delegation.' >&2 ;;
+            authentication) echo 'Failed while loading authentication configuration and credentials.' >&2 ;;
+            mitmdump) echo 'Failed while starting mitmdump and initializing its authentication addon and CA.' >&2 ;;
+            relay) echo 'Failed while publishing the CA and starting the socket relay.' >&2 ;;
+            client-config) echo 'Failed while publishing client configuration.' >&2 ;;
+        esac
         exit 1
     fi
     options+=(--mount "type=bind,src=$state/shared,dst=/run/mahl-proxy,ro")

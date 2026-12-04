@@ -62,12 +62,21 @@ if args[0] == "run":
         sys.exit(125)
     mount = args[args.index("--mount") + 1]
     shared = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+    if os.environ.get("MAHL_TEST_PROXY_STAGE"):
+        (shared / "startup-stage").write_text(os.environ["MAHL_TEST_PROXY_STAGE"] + "\n")
+        sys.exit(0)
     (shared / "ca.pem").write_text("public test certificate")
     (shared / "client.json").write_text('{"env": {}, "git_rewrites": []}')
     config_mount = next(arg for arg in args if "dst=/run/mahl-auth.json" in arg)
     config_path = Path(config_mount.split("src=", 1)[1].split(",dst=", 1)[0])
     Path(os.environ["MAHL_TEST_AUTH_PLAN"]).write_bytes(config_path.read_bytes())
     (shared / "ready").touch()
+if args[0] == "inspect":
+    if os.environ.get("MAHL_TEST_PROXY_INSPECT_FAIL"):
+        sys.exit(125)
+    print(os.environ.get("MAHL_TEST_PROXY_STATE", "running 0 false"))
+if args[0] == "logs":
+    print("synthetic proxy startup log")
 if args[0] == "start":
     if os.environ.get("MAHL_TEST_SHARED_SYMLINK"):
         calls = [json.loads(line) for line in Path(os.environ["MAHL_TEST_LOG"]).read_text().splitlines()]
@@ -716,6 +725,73 @@ class WrapperTests(unittest.TestCase):
         calls = self.calls()
         self.assertNotIn("create", [call[0] for call in calls])
         self.assertEqual(calls[-1][0], "rm")
+        self.assert_clean()
+
+    def test_proxy_diagnostics_refuse_real_credentials_before_podman(self):
+        result = self.run_mahl(online=True, MAHL_PROXY_DIAGNOSTICS="1")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("literal mahl-diagnostic", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertNotIn(self.env["GH_TOKEN"], result.stderr)
+        self.assert_clean()
+
+    def test_proxy_diagnostics_show_logs_without_launching_agent(self):
+        for state in ("running 0 false", "exited 1 false"):
+            with self.subTest(state=state):
+                result = self.run_mahl(online=True, MAHL_PROXY_DIAGNOSTICS="1",
+                                       GH_TOKEN="mahl-diagnostic", MAHL_TEST_PROXY_STATE=state)
+                self.assertEqual(result.returncode, 0 if state.startswith("running") else 1,
+                                 result.stderr)
+                self.assertIn("synthetic proxy startup log", result.stderr)
+                proxy = next(call for call in self.calls() if call[0] == "run")
+                self.assertIn("MAHL_PROXY_DIAGNOSTICS=1", proxy)
+                self.assertIn("Proxy diagnostic: ready is present", result.stderr)
+                self.assertNotIn("create", [call[0] for call in self.calls()])
+                self.assert_clean()
+
+    def test_proxy_early_exit_reports_stage_and_cleans_up(self):
+        for stage, message in (("resource-limits", "cgroup delegation"),
+                               ("authentication", "credentials"),
+                               ("mitmdump", "authentication addon and CA"),
+                               ("relay", "socket relay"),
+                               ("client-config", "client configuration"),
+                               ("test-secret-not-for-container", None)):
+            with self.subTest(stage=stage):
+                result = self.run_mahl(online=True, MAHL_TEST_PROXY_STAGE=stage,
+                                       MAHL_TEST_PROXY_STATE="exited 1 false")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("exited before becoming ready", result.stderr)
+                self.assertNotIn("30 seconds", result.stderr)
+                self.assertNotIn("test-secret", result.stderr)
+                if message:
+                    self.assertIn(message, result.stderr)
+                self.assertNotIn("create", [call[0] for call in self.calls()])
+                self.assert_clean()
+
+    def test_proxy_oom_reports_memory_setting(self):
+        result = self.run_mahl(online=True, MAHL_TEST_PROXY_STAGE="mitmdump",
+                               MAHL_TEST_PROXY_STATE="exited 137 true")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("increase MAHL_PROXY_MEMORY", result.stderr)
+        self.assertIn("exit code: 137", result.stderr)
+        self.assert_clean()
+
+    def test_proxy_still_running_at_deadline_reports_timeout_and_stage(self):
+        sleep_tool = self.tools / "sleep"
+        sleep_tool.write_text("#!/bin/sh\nexit 0\n")
+        sleep_tool.chmod(0o755)
+        result = self.run_mahl(online=True, MAHL_TEST_PROXY_STAGE="mitmdump")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("did not become ready within 30 seconds", result.stderr)
+        self.assertIn("authentication addon and CA", result.stderr)
+        self.assertNotIn("create", [call[0] for call in self.calls()])
+        self.assert_clean()
+
+    def test_proxy_inspection_failure_does_not_start_agent(self):
+        result = self.run_mahl(online=True, MAHL_TEST_PROXY_INSPECT_FAIL="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Cannot inspect authentication proxy startup", result.stderr)
+        self.assertNotIn("create", [call[0] for call in self.calls()])
         self.assert_clean()
 
     def state_mounts(self):

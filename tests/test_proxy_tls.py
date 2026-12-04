@@ -41,6 +41,51 @@ class ProxyConfigurationTests(unittest.TestCase):
         self.assertFalse(any(arg.startswith("body_size_limit=") for arg in command))
 
 
+@unittest.skipIf(certs is None, "Requires mitmproxy")
+class ProxyBuildContextTests(unittest.TestCase):
+    def test_auth_addon_initializes_from_built_context(self):
+        # Image COPY preserves epoch-zero archive timestamps. Exercise the
+        # production runner to ensure authentication loads without a watcher.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = subprocess.run(
+                ["bash", str(CONTAINER.parent / "bin" / "mahl-build-context"), str(CONTAINER.parent)],
+                check=True, capture_output=True, timeout=10,
+            ).stdout
+            subprocess.run(["tar", "--extract", "--file=-", "--directory", str(root)],
+                           input=context, check=True, capture_output=True, timeout=10)
+            for name in ("auth_addon.py", "auth_proxy.py"):
+                self.assertEqual((root / "container" / name).stat().st_mtime, 0)
+            config = root / "plan.json"
+            config.write_text(json.dumps(make_plan().config))
+            ready = root / "auth-ready"
+            confdir = root / "ca"
+            with socket.socket() as reserved:
+                reserved.bind(("127.0.0.1", 0))
+                port = reserved.getsockname()[1]
+            command = mahl_proxy.mitmdump_command(confdir, port)
+            command[1] = str(root / "container" / "auth_proxy.py")
+            with (root / "startup.log").open("wb") as log:
+                child = subprocess.Popen(command, env=dict(
+                    os.environ, GH_TOKEN="mahl-diagnostic", MAHL_AUTH_PLAN=str(config),
+                    MAHL_AUTH_READY=str(ready),
+                ), stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.is_file() and time.monotonic() < deadline:
+                        self.assertIsNone(child.poll(), "mitmdump exited before addon initialization")
+                        time.sleep(0.05)
+                    self.assertTrue(ready.is_file(), "Authentication addon from build archive never initialized")
+                    self.assertTrue((confdir / "mitmproxy-ca-cert.pem").is_file())
+                finally:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+
+
 @unittest.skipIf(certs is None or shutil.which("curl") is None,
                  "Requires mitmproxy and curl")
 class ProxyTLSTests(unittest.TestCase):
@@ -145,9 +190,19 @@ class ProxyTLSTests(unittest.TestCase):
         # reading a streamed upload. Only this test uses a self-signed local upstream.
         route = self.root / "route.py"
         route.write_text(
-            "def requestheaders(flow):\n"
-            "    flow.request.host = '127.0.0.1'\n"
-            f"    flow.request.port = {self.server.server_port}\n"
+            "import sys\n"
+            "from mitmproxy.tools import cmdline\n"
+            "from mitmproxy.tools.main import run\n"
+            "from auth_proxy import AuthProxy\n"
+            "class Route:\n"
+            "    def requestheaders(self, flow):\n"
+            "        flow.request.host = '127.0.0.1'\n"
+            f"        flow.request.port = {self.server.server_port}\n"
+            "class FixtureProxy(AuthProxy):\n"
+            "    def __init__(self, options):\n"
+            "        super().__init__(options)\n"
+            "        self.addons.add(Route())\n"
+            "run(FixtureProxy, cmdline.mitmdump, sys.argv[1:])\n"
         )
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
@@ -157,17 +212,17 @@ class ProxyTLSTests(unittest.TestCase):
         config.write_text(json.dumps(self.plan.config))
         self.auth_ready = self.root / "auth-ready"
         command = mahl_proxy.mitmdump_command(self.root / "proxy", self.port, self.plan)
-        command[0] = str(Path(sys.executable).with_name("mitmdump"))
+        command[1] = str(route)
         # Include the redirect fixture in interception so its headers can be inspected.
         command += [
             "--set", r"allow_hosts=^(api\.github\.com|github\.com|gitlab\.com|other\.invalid):443$",
-            "--set", "upstream_cert=false", "--set", "ssl_insecure=true", "-s", str(route),
+            "--set", "upstream_cert=false", "--set", "ssl_insecure=true",
         ]
         self.log = (self.root / "proxy.log").open("wb")
         self.addCleanup(self.log.close)
         self.proxy = subprocess.Popen(command, env=dict(
             os.environ, GH_TOKEN="synthetic-test-token", GITLAB_TOKEN="synthetic-lab-token",
-            MAHL_AUTH_PLAN=str(config), MAHL_AUTH_READY=str(self.auth_ready),
+            MAHL_AUTH_PLAN=str(config), MAHL_AUTH_READY=str(self.auth_ready), PYTHONPATH=str(CONTAINER),
         ), stdout=self.log, stderr=self.log)
         self.addCleanup(self.close_proxy)
         self.ca = self.root / "proxy" / "mitmproxy-ca-cert.pem"

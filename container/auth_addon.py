@@ -41,6 +41,3 @@ def from_environment():
     plan = load_proxy_plan(os.environ.get("MAHL_AUTH_PLAN"))
     credentials = read_secrets(plan, os.environ, consume=True)
     return AuthAddon(AuthEngine(plan, credentials), os.environ.pop("MAHL_AUTH_READY", None))
-
-
-addons = [from_environment()]
