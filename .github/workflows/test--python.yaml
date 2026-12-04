@@ -1,0 +1,57 @@
+name: test / python
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/test--python.yaml
+      - bin/**
+      - container/**
+      - tests/**
+      - Dockerfile
+  pull_request:
+    paths:
+      - .github/workflows/test--python.yaml
+      - bin/**
+      - container/**
+      - tests/**
+      - Dockerfile
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Check Bash syntax
+        run: |
+          bash -n bin/mahl
+          bash -n bin/mahl-build-context
+      - name: Run tests without optional dependencies
+        run: python -B -m unittest discover -s tests -v
+
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install the production proxy dependency
+        run: |
+          MITMPROXY_VERSION=$(sed -n 's/^ARG MITMPROXY_VERSION=//p' Dockerfile)
+          python -m pip install "mitmproxy==${MITMPROXY_VERSION}"
+      - name: Check proxy test prerequisites
+        run: |
+          python -c 'from mitmproxy import certs, connection, http'
+          curl --version
+      - name: Run tests including proxy adapter and TLS integration
+        run: python -B -m unittest discover -s tests -v

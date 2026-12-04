@@ -1,0 +1,34 @@
+name: lint / renovate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/lint--renovate.yaml
+      - renovate.json
+
+permissions:
+  contents: read
+
+env:
+  # renovate: datasource=npm depName=pnpm
+  PNPM_VERSION: "12.16.1"
+  # renovate: datasource=npm depName=renovate
+  RENOVATE_VERSION: "44.190"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          dest: ~/.pnpm
+      - run: pnpm add -g "renovate@${RENOVATE_VERSION}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            renovate.json
+      - run: renovate-config-validator --strict
+        env:
+          LOG_LEVEL: "warn"

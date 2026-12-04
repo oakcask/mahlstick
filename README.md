@@ -220,7 +220,8 @@ the same dummy value for each selected token environment variable.
 ## Tests
 
 ```bash
-bash -n bin/mahl bin/mahl-build-context
+bash -n bin/mahl
+bash -n bin/mahl-build-context
 python3 -B -m unittest discover -s tests -v
 ```
 
