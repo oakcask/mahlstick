@@ -1,13 +1,25 @@
-FROM docker.io/library/python:3.15.2 AS base
+FROM docker.io/library/ubuntu:24.04 AS base
 
 # Add project-specific tools here; the agent runs without package-manager privileges.
+# Install Git from the git-core PPA for the latest stable release.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        bash build-essential ca-certificates curl gh git jq procps ripgrep socat \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates software-properties-common \
+    && add-apt-repository --yes --no-update ppa:git-core/ppa \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bash build-essential curl gh git jq procps \
+        python3 python3-dev python3-venv ripgrep socat \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --gid 1000 agent \
+# Keep Python packages separate from Ubuntu's externally managed Python.
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+# Ubuntu reserves UID/GID 1000 for its default user; replace it with agent.
+RUN userdel --remove ubuntu \
+    && groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash agent \
     && mkdir -p /work /home/agent/.freehand \
     && chown agent:agent /work /home/agent/.freehand \

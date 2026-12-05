@@ -64,6 +64,12 @@ local sources when their fingerprint differs.
 
 ## Custom tools and settings
 
+Both images use Ubuntu 24.04 LTS with its system Python 3.12. Git is installed
+from `ppa:git-core/ppa` for the latest stable release available at build time.
+FreeHand and mitmproxy are installed in `/opt/venv`, which is on `PATH`
+(including `python` and `pip`). Use apt for system packages and pip for
+additional Python packages in build-time setup scripts.
+
 Set `MAHL_SETUP_SCRIPT` on the host to explicitly select a shell script. It runs
 with `/bin/sh` as **root during the agent image build**, not on the host or at
 container startup. For example, create `~/.config/mahl/setup.sh`:
