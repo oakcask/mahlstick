@@ -337,7 +337,26 @@ mode rejects App credentials; use the synthetic-token setup below instead.
   After a crash or `SIGKILL`, inspect `podman ps -a` and remove leftover `mahl.*`
   containers with `podman rm -f NAME`.
 
-## Startup troubleshooting
+## Proxy logs and startup troubleshooting
+
+During an online session, mahl prints a command such as:
+
+```bash
+podman logs --follow --timestamps mahl.ABCDEFGH-proxy
+```
+
+Run the printed command in another terminal. Each session has its own container
+name; find running proxies with `podman ps --filter name=-proxy` if needed.
+Normal operation emits JSON connection events to stderr, including client/server
+IDs, destination host and port, peer addresses, connection duration, connection
+failures, TLS/HTTP errors, and `inactivity_timeout`. These include CONNECT tunnels
+used for API traffic outside the authentication providers. Errors use fixed
+categories instead of raw exception messages. Request paths, queries, headers,
+and bodies are not included in these events. A disconnect event alone does not
+identify who closed the connection or prove that it was a reset.
+
+Containers are removed when mahl exits. To retain logs, start the printed command
+while mahl is running and redirect its output to a local file.
 
 If the authentication proxy cannot start, mahl reports early container exits,
 the exit code, and the last startup stage when available. An out-of-memory exit

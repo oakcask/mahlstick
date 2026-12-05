@@ -212,6 +212,8 @@ class ProxyTLSTests(unittest.TestCase):
         config.write_text(json.dumps(self.plan.config))
         self.auth_ready = self.root / "auth-ready"
         command = mahl_proxy.mitmdump_command(self.root / "proxy", self.port, self.plan)
+        if self._testMethodName == "test_unintercepted_tunnel_inactivity_is_logged":
+            command += ["--set", "tcp_timeout=1"]
         command[1] = str(route)
         # Include the redirect fixture in interception so its headers can be inspected.
         command += [
@@ -269,6 +271,34 @@ class ProxyTLSTests(unittest.TestCase):
         result = subprocess.run(self.curl_command(url), text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["authorization"]
+
+    def test_unintercepted_tunnel_inactivity_is_logged(self):
+        # FreeHand's API traffic is outside allow_hosts and uses this tunnel path.
+        client = http.client.HTTPSConnection(
+            "127.0.0.1", self.port, context=ssl._create_unverified_context(), timeout=5,
+        )
+        self.addCleanup(client.close)
+        client.set_tunnel("127.0.0.1", self.server.server_port)
+        client.request("GET", "/?private-query", headers={"Authorization": "private-header"})
+        response = client.getresponse()
+        self.assertEqual(response.status, 200)
+        response.read()
+        self.assertEqual(client.sock.recv(1), b"")
+        deadline = time.monotonic() + 5
+        while True:
+            events = [json.loads(line) for line in (self.root / "proxy.log").read_text().splitlines()
+                      if line.startswith('{"component": "mahl-proxy"')]
+            if any(event["event"] == "client_disconnected" for event in events):
+                break
+            self.assertLess(time.monotonic(), deadline, "Missing tunnel disconnect event")
+            time.sleep(0.05)
+        timeout = next(event for event in events if event["event"] == "inactivity_timeout")
+        connected = next(event for event in events if event["event"] == "server_connected")
+        self.assertEqual(timeout["client_id"], connected["client_id"])
+        self.assertIn("server_disconnected", [event["event"] for event in events])
+        log = (self.root / "proxy.log").read_text()
+        self.assertNotIn("private-query", log)
+        self.assertNotIn("private-header", log)
 
     def test_curl_trust_auth_and_redirect(self):
         self.assertEqual(self.curl_auth("https://api.github.com/user"), "Bearer synthetic-test-token")

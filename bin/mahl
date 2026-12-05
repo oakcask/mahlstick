@@ -424,6 +424,7 @@ if ! "$offline" && ! "$login"; then
         esac
         exit 1
     fi
+    printf 'Proxy logs: podman logs --follow --timestamps %s-proxy\n' "$name" >&2
     options+=(--mount "type=bind,src=$state/shared,dst=/run/mahl-proxy,ro")
 fi
 if [[ -t 0 && -t 1 ]]; then
