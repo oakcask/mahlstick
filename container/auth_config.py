@@ -1,8 +1,10 @@
-"""Host-side planner: output contains secret references, never secret values."""
+"""Host-side planner: keep secret snapshots separate from public configuration."""
 
 import argparse
+import copy
 import json
 import os
+import stat
 from pathlib import Path
 import sys
 
@@ -21,7 +23,32 @@ def main():
     try:
         plan = load_toml(args.config)
         read_secrets(plan, os.environ)
-        (args.output_dir / "auth-plan.json").write_text(json.dumps(plan.config) + "\n")
+        config = copy.deepcopy(plan.config)
+        files = []
+        base = Path(args.config).resolve().parent if args.config else Path.cwd()
+        for instance in plan.instances:
+            for field in instance.spec.secret_files:
+                if os.environ.get("MAHL_PROXY_DIAGNOSTICS") == "1":
+                    raise ConfigError("GitHub App credentials cannot be used in diagnostic mode.")
+                source = base / config["auth"][instance.name][field]
+                try:
+                    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise OSError()
+                        value = stream.read(65537)
+                    if not value or len(value) > 65536:
+                        raise OSError()
+                except OSError:
+                    raise ConfigError("Cannot read private_key_file (maximum 64 KiB).") from None
+                name = f"auth-key-{len(files)}"
+                destination = args.output_dir / name
+                with destination.open("xb") as stream:
+                    destination.chmod(0o600)
+                    stream.write(value)
+                files.append(name)
+                config["auth"][instance.name][field] = f"/run/mahl-secrets/{name}"
+        (args.output_dir / "auth-secret-files").write_text("".join(name + "\n" for name in files))
+        (args.output_dir / "auth-plan.json").write_text(json.dumps(config) + "\n")
         (args.output_dir / "auth-secret-env").write_text("".join(name + "\n" for name in plan.secret_envs))
     except ConfigError as error:
         print(str(error), file=sys.stderr)

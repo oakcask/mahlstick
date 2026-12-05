@@ -220,8 +220,9 @@ is not limited by mahl.
 
 ## Authentication configuration
 
-Built-in providers are `github` (default token: `GH_TOKEN`) and `gitlab`
-(`GITLAB_TOKEN`). To replace the default GitHub-only setup, create a host-side file:
+Built-in providers are `github` (default token: `GH_TOKEN`), `gitlab`
+(`GITLAB_TOKEN`), and `github-app` (see below). To replace the default GitHub-only
+setup, create a host-side file:
 
 ```toml
 [auth.github]
@@ -237,8 +238,9 @@ token_env = "GITLAB_TOKEN"
 MAHL_AUTH_CONFIG="$HOME/.config/mahl/auth.toml" mahl
 ```
 
-Use environment variable **names**, not token values, in the file. For self-hosted
-services, set both `web_origin` and `api_origin` to HTTPS URLs. Multiple instances
+Use environment variable **names**, not token values, in the file. For token-based
+providers on self-hosted services, set both `web_origin` and `api_origin` to HTTPS
+URLs. Multiple instances
 are allowed, but their host/port pairs must not overlap. An empty `[auth]` table
 provides proxy access without authentication injection. Offline and login modes
 ignore this file.
@@ -247,7 +249,68 @@ Real service tokens stay in the proxy; the agent receives dummy tokens and a
 public CA certificate. The proxy injects credentials only into matching API and
 Git HTTPS requests, and rewrites supported SSH Git URLs to HTTPS on the agent.
 Permissions come from the token: this is **not** a read-only or destination-allowlist
-proxy. Use narrowly scoped tokens and restart `mahl` after refreshing them.
+proxy. Use narrowly scoped tokens. For externally supplied tokens, restart `mahl`
+after refreshing them.
+
+### GitHub App with automatic token renewal
+
+For longer sessions, `github-app` can issue and renew installation access tokens
+inside the proxy. This currently supports **github.com**. Create a dedicated
+GitHub App with the repository permissions below and install it on the repositories
+you want to use. Download its RSA private key and keep it outside the project.
+
+Save an authentication configuration, for example as `~/.config/mahl/auth.toml`,
+with the downloaded key alongside it as `app.pem`:
+
+```toml
+[auth.github]
+provider = "github-app"
+client_id = "Iv1.REPLACE_ME"
+installation_id = 123456
+private_key_file = "app.pem"
+repository_ids = [987654321]
+session_seconds = 259200 # Three days from proxy startup; default if omitted.
+
+[auth.github.permissions]
+contents = "write"
+pull_requests = "write"
+actions = "write"
+# workflows = "write" # Add if pushing changes to .github/workflows/.
+```
+
+Replace the example IDs with the App's **Client ID**, its **installation ID**,
+and the target repository's numeric ID. For the repository ID, run
+`gh api repos/OWNER/REPO --jq .id` using your existing host authentication.
+See GitHub's [installation token documentation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+for installation ID lookup. App permissions must cover the requested permissions.
+Both `repository_ids` and `permissions` are required, so token issuance never
+defaults to all installed repositories or all App permissions.
+
+```bash
+chmod 600 ~/.config/mahl/app.pem
+MAHL_AUTH_CONFIG="$HOME/.config/mahl/auth.toml" mahl
+```
+
+`GH_TOKEN` is not required for this configuration. Relative key paths resolve from
+the TOML file's directory. The launcher snapshots the key into its private
+temporary control directory and mounts that snapshot read-only in the proxy only;
+neither the key nor real tokens enter the agent or the image build. Keep the App's
+installation itself restricted: the signing key can issue tokens for any
+installation and permissions granted to that App. Key rotation takes effect on
+the next `mahl` start.
+
+The proxy obtains the first token before becoming ready, then renews it in the
+background about five minutes before its one-hour expiry. Git and API requests
+use the current cached token without restarting the agent. Temporary renewal
+failures retry with backoff while the old token remains valid. Once a token expires
+or the session limit is reached, new authenticated requests fail with HTTP 502;
+requests already sent upstream are not replayed or interrupted. The session limit
+accepts 1 to 2592000 seconds (30 days); restart `mahl` to begin a new session.
+
+Supported permission fields are `contents`, `pull_requests`, and `actions`
+(`read` or `write`), `workflows` (`write`), and `metadata` (`read`, also implicitly
+granted by GitHub). Renewal does not refresh externally supplied PATs. Diagnostic
+mode rejects App credentials; use the synthetic-token setup below instead.
 
 ## State and isolation
 

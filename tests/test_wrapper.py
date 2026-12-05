@@ -737,6 +737,42 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assert_clean()
 
+    def test_github_app_key_is_mounted_only_in_proxy_and_not_built_or_serialized(self):
+        from test_github_app import APP_TOML
+        key = self.root / "app.pem"
+        key.write_text("synthetic-app-private-key")
+        config = self.root / "app.toml"
+        config.write_text(APP_TOML)
+        result = self.run_mahl("--build", online=True, GH_TOKEN="", MAHL_AUTH_CONFIG=str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        proxy = next(call for call in calls if call[0] == "run")
+        agent = next(call for call in calls if call[0] == "create")
+        mounts = [arg for arg in proxy if "dst=/run/mahl-secrets/" in arg]
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0].endswith("dst=/run/mahl-secrets/auth-key-0,ro"))
+        self.assertNotIn("mahl-secrets", json.dumps(agent))
+        self.assertNotIn("GH_TOKEN", proxy)
+        self.assertNotIn(str(key), json.dumps(calls))
+        self.assertNotIn("synthetic-app-private-key", json.dumps(calls) + result.stderr + result.stdout)
+        saved = Path(self.env["MAHL_TEST_AUTH_PLAN"]).read_text()
+        self.assertNotIn("synthetic-app-private-key", saved)
+        self.assertNotIn(str(key), saved)
+        for target in ("agent", "proxy"):
+            self.assertNotIn(b"synthetic-app-private-key", (self.contexts / (target + ".tar")).read_bytes())
+        self.assert_clean()
+
+    def test_github_app_diagnostics_are_rejected_before_podman(self):
+        from test_github_app import APP_TOML
+        config = self.root / "app.toml"
+        config.write_text(APP_TOML)
+        result = self.run_mahl(online=True, GH_TOKEN="", MAHL_AUTH_CONFIG=str(config),
+                               MAHL_PROXY_DIAGNOSTICS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot be used in diagnostic mode", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assert_clean()
+
     def test_online_requires_host_token_before_starting(self):
         result = self.run_mahl(online=True, GH_TOKEN="")
         self.assertEqual(result.returncode, 2)

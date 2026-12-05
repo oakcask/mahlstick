@@ -114,6 +114,32 @@ class AuthAddonTests(unittest.TestCase):
                 addon.running()
                 self.assertTrue(ready.is_file())
 
+    def test_app_lifecycle_rotates_credentials_and_expired_token_returns_502(self):
+        from test_github_app import CONFIG
+        from mahl_auth.github_app import TokenUnavailable
+        from unittest.mock import Mock
+        plan = make_plan({"auth": {"app": CONFIG}})
+        runtime = Mock()
+        runtime.credentials.return_value = {"token": "initial-token"}
+        with patch.object(plan.instances[0].provider, "runtime", return_value=runtime):
+            engine = AuthEngine(plan, {})
+        addon = self.module.AuthAddon(engine)
+        addon.running()
+        runtime.start.assert_called_once()
+        for token in ("initial-token", "replacement-token"):
+            runtime.credentials.return_value = {"token": token}
+            flow = self.flow("https://api.github.com/repos/owner/repo/actions/runs")
+            addon.requestheaders(flow)
+            self.assertEqual(flow.request.headers["Authorization"], "Bearer " + token)
+        runtime.credentials.side_effect = TokenUnavailable("private-key-detail")
+        flow = self.flow("https://api.github.com/repos/owner/repo/actions/runs")
+        addon.requestheaders(flow)
+        self.assertEqual(flow.response.status_code, 502)
+        self.assertNotIn(b"private-key", flow.response.content)
+        self.assertNotIn("Authorization", flow.request.headers)
+        addon.done()
+        runtime.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

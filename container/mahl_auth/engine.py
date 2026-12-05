@@ -26,6 +26,23 @@ class AuthEngine:
             instance.name: MappingProxyType({key: credentials[env] for key, env in instance.spec.secrets})
             for instance in plan.instances
         }
+        self._runtimes = {}
+        try:
+            for instance in plan.instances:
+                factory = getattr(instance.provider, "runtime", None)
+                if factory is not None:
+                    self._runtimes[instance.name] = factory(plan.config["auth"][instance.name])
+        except Exception:
+            self.close()
+            raise
+
+    def start(self):
+        for runtime in self._runtimes.values():
+            runtime.start()
+
+    def close(self):
+        for runtime in self._runtimes.values():
+            runtime.close()
 
     def authenticate(self, request, upstream):
         matches = [(instance, rule) for instance in self.plan.instances
@@ -37,7 +54,9 @@ class AuthEngine:
         instance, rule = matches[0]
         if upstream is None or (upstream[0].lower(), upstream[1]) != rule.origin.address:
             raise AuthError("Upstream authority mismatch.")
-        patch = instance.provider.authenticate(rule.id, request, self._secrets[instance.name])
+        runtime = self._runtimes.get(instance.name)
+        secrets = runtime.credentials() if runtime is not None else self._secrets[instance.name]
+        patch = instance.provider.authenticate(rule.id, request, secrets)
         if not isinstance(patch, HeaderPatch):
             raise AuthError("Invalid authentication patch.")
         seen = set()

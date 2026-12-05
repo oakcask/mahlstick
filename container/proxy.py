@@ -98,6 +98,8 @@ def run():
     try:
         if os.environ.get("MAHL_PROXY_DIAGNOSTICS") == "1":
             plan = load_proxy_plan(os.environ.get("MAHL_AUTH_PLAN"))
+            if any(instance.spec.secret_files for instance in plan.instances):
+                raise RuntimeError("Diagnostic mode does not accept secret files")
             credentials = read_secrets(plan, os.environ)
             if any(value != "mahl-diagnostic" for value in credentials.values()):
                 raise RuntimeError("Diagnostic mode requires synthetic credentials")

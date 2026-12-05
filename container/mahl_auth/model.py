@@ -125,6 +125,8 @@ class ProviderSpec:
     # Logical secret name -> host environment variable. No secret values here.
     secrets: tuple[tuple[str, str], ...]
     client: ClientSettings = ClientSettings()
+    # Configuration field names containing host-side secret file references.
+    secret_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

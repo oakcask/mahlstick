@@ -178,6 +178,10 @@ if ! "$offline" && ! "$login"; then
         fi
         auth_secret_options+=(--env "$secret_name")
     done
+    mapfile -t auth_secret_files < "$state/auth-secret-files"
+    for secret_file in "${auth_secret_files[@]}"; do
+        auth_secret_options+=(--mount "type=bind,src=$state/$secret_file,dst=/run/mahl-secrets/$secret_file,ro")
+    done
 fi
 
 # Strict syntax prevents values such as 0/-1 (unlimited) and tmpfs option injection.

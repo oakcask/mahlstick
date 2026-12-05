@@ -16,8 +16,12 @@ class AuthAddon:
         self.ready_path = ready_path
 
     def running(self):
+        self.engine.start()
         if self.ready_path:
             Path(self.ready_path).touch()
+
+    def done(self):
+        self.engine.close()
 
     def requestheaders(self, flow: http.HTTPFlow):
         request = flow.request
