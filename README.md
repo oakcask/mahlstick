@@ -62,6 +62,62 @@ or edit `Dockerfile` to update pinned dependencies. Builds may
 use the network **even with `--offline`**. Custom image tags are also rebuilt from
 local sources when their fingerprint differs.
 
+## Using Fine-grained PAT for one repository
+
+For code changes, PR creation, and workflow runs in `OWNER/REPO`, create a
+[fine-grained personal access token](https://github.com/settings/personal-access-tokens/new?name=mahl&expires_in=3&contents=write&pull_requests=write&actions=write).
+This link pre-fills a three-day lifetime and the permissions below; it does not
+issue a token or select a repository automatically.
+
+1. Set **Resource owner** to the user or organization that owns `OWNER/REPO`.
+2. Confirm **Expiration** is three days from now, or choose another short lifetime.
+3. Under **Repository access**, choose **Only select repositories** and select
+   only `REPO`.
+4. Confirm these **Repository permissions**, then generate the token:
+
+| Permission | Access | Purpose |
+|---|---|---|
+| Contents | Read and write | Fetch code, push commits and branches. |
+| Pull requests | Read and write | Read and create PRs. |
+| Actions | Read and write | Read workflow runs and logs, rerun jobs/runs, and dispatch workflows that support `workflow_dispatch`. |
+| Metadata | Read-only (included automatically) | Read repository metadata. |
+
+See GitHub's [token setup documentation](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+and [workflow run permissions](https://docs.github.com/en/rest/actions/workflow-runs).
+**Actions: Read and write** covers both run reading and reruns. The separate
+**Workflows: Write** permission is needed only if you also want to push changes
+to workflow files under `.github/workflows/`.
+
+From the local checkout of `OWNER/REPO`, run this in **Bash on the host** and paste
+the generated token at the hidden prompt:
+
+```bash
+(
+  read -r -s -p 'Fine-grained PAT: ' GH_TOKEN || exit 1
+  printf '\n'
+  export GH_TOKEN
+  mahl
+)
+```
+
+The subshell keeps the pasted token out of shell history and the parent shell's
+environment. `mahl` passes it only to the authentication proxy. To run a specific
+command instead of FreeHand, replace `mahl` above with, for example:
+
+```bash
+mahl -- gh run list --repo OWNER/REPO
+mahl -- gh run view RUN_ID --repo OWNER/REPO --log-failed
+mahl -- gh run rerun RUN_ID --repo OWNER/REPO --failed
+```
+
+The token cannot exceed your own repository access; repository rules and
+organization policies still apply, and an organization may require token approval.
+This example assumes a repository you own or an organization repository where you
+are a member; fine-grained PATs have limitations for outside collaborators.
+The selected repository limits private access and write permissions, but GitHub
+still permits reading public repositories. After expiration, generate a new token
+and restart `mahl` with it.
+
 ## Custom tools and settings
 
 Both images use Ubuntu 24.04 LTS with its system Python 3.12. Git is installed
