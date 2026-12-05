@@ -176,7 +176,8 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("Usage: mahl "))
         for name in ("MAHL_IMAGE", "MAHL_PROXY_IMAGE", "MAHL_STATE_VOLUME",
-                     "MAHL_AUTH_CONFIG", "MAHL_LOGIN_PORT", "MAHL_MEMORY", "MAHL_SETUP_SCRIPT"):
+                     "MAHL_AUTH_CONFIG", "MAHL_LOGIN_PORT", "MAHL_MEMORY", "MAHL_SETUP_SCRIPT",
+                     "MAHL_HOME_VOLUME"):
             self.assertIn(name, result.stdout)
         self.assertFalse(self.log.exists())
 
@@ -817,12 +818,62 @@ class WrapperTests(unittest.TestCase):
         self.assertNotIn("create", [call[0] for call in self.calls()])
         self.assert_clean()
 
-    def state_mounts(self):
+    def volume_mounts(self, destination):
         return [
             call[i + 1] for call in self.calls() if call[0] == "create"
             for i, arg in enumerate(call)
             if arg == "--mount" and call[i + 1].startswith("type=volume,")
+            and f",dst={destination}," in call[i + 1]
         ]
+
+    def state_mounts(self):
+        return self.volume_mounts("/home/agent/.freehand")
+
+    def home_mounts(self):
+        return self.volume_mounts("/home/agent")
+
+    def test_home_is_reused_in_all_modes_and_not_removed(self):
+        for mode in ("--offline", "--login", None):
+            result = self.run_mahl(*([mode] if mode else []), online=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        mounts = self.home_mounts()
+        workspace_hash = hashlib.sha256((str(self.workspace) + "\n").encode()).hexdigest()[:16]
+        expected = f"type=volume,src=mahl-state-{workspace_hash}-home,dst=/home/agent,U=true"
+        self.assertEqual(mounts, [expected] * 3)
+        for call in self.calls():
+            if call[0] == "create":
+                tmpfs = [call[i + 1] for i, arg in enumerate(call) if arg == "--tmpfs"]
+                self.assertFalse(any(arg.startswith("/home/agent:") for arg in tmpfs))
+                self.assertIn("HOME=/home/agent", call)
+            elif call[0] == "run":
+                self.assertFalse(any(arg.startswith("type=volume,") for arg in call))
+        self.assertNotIn("volume", [call[0] for call in self.calls()])
+        self.assert_clean()
+
+    def test_home_volume_override_is_agent_only(self):
+        result = self.run_mahl(online=True, MAHL_HOME_VOLUME="my-mahl-home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.home_mounts(), [
+            "type=volume,src=my-mahl-home,dst=/home/agent,U=true"
+        ])
+        self.assertNotIn("my-mahl-home", self.state_mounts()[0])
+        proxy = next(call for call in self.calls() if call[0] == "run")
+        self.assertNotIn("my-mahl-home", " ".join(proxy))
+
+    def test_volume_paths_and_mount_option_injection_are_rejected(self):
+        for name in ("MAHL_HOME_VOLUME", "MAHL_STATE_VOLUME"):
+            for value in ("/tmp/home", "../home", "home,dst=/work", "home\n"):
+                with self.subTest(name=name, value=value):
+                    result = self.run_mahl(**{name: value})
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(name, result.stderr)
+                    self.assertFalse(self.log.exists())
+
+    def test_home_and_state_cannot_use_the_same_volume(self):
+        result = self.run_mahl(MAHL_HOME_VOLUME="same", MAHL_STATE_VOLUME="same")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("different volumes", result.stderr)
+        self.assertFalse(self.log.exists())
 
     def test_freehand_state_is_reused_and_not_removed(self):
         for _ in range(2):
@@ -845,12 +896,16 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         mounts = self.state_mounts()
         self.assertNotEqual(mounts[0], mounts[1])
+        self.assertNotEqual(*self.home_mounts())
 
     def test_state_volume_override_is_agent_only(self):
         result = self.run_mahl(online=True, MAHL_STATE_VOLUME="my-mahl-state")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state_mounts(), [
             "type=volume,src=my-mahl-state,dst=/home/agent/.freehand,U=true"
+        ])
+        self.assertEqual(self.home_mounts(), [
+            "type=volume,src=my-mahl-state-home,dst=/home/agent,U=true"
         ])
         proxy = next(call for call in self.calls() if call[0] == "run")
         self.assertNotIn("my-mahl-state", " ".join(proxy))
@@ -864,9 +919,12 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(container=call[0]):
                 self.assertEqual(call[call.index("--user") + 1], "12345:23456")
                 self.assertEqual(call[call.index("--userns") + 1], "keep-id")
-                self.assertTrue(any(
-                    arg.startswith("/home/agent:rw,nosuid,nodev,mode=0700,U,size=") for arg in call
-                ))
+                if call[0] == "run":
+                    self.assertTrue(any(
+                        arg.startswith("/home/agent:rw,nosuid,nodev,mode=0700,U,size=") for arg in call
+                    ))
+                else:
+                    self.assertTrue(self.home_mounts()[0].endswith("dst=/home/agent,U=true"))
                 tmpfs_options = [call[i + 1] for i, arg in enumerate(call) if arg == "--tmpfs"]
                 self.assertFalse(any("uid=" in arg or "gid=" in arg for arg in tmpfs_options))
                 workspace_mounts = [arg for arg in call if "dst=/work" in arg]
@@ -881,7 +939,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(call.count(flag), 1, flag)
         self.assertEqual(call[call.index("--cgroupns") + 1], "private")
         self.assertIn(f"/tmp:rw,nosuid,nodev,mode=1777,size={tmp}", call)
-        self.assertIn(f"/home/agent:rw,nosuid,nodev,mode=0700,U,size={home}", call)
+        if home is None:
+            self.assertFalse(any(arg.startswith("/home/agent:") for arg in call))
+        else:
+            self.assertIn(f"/home/agent:rw,nosuid,nodev,mode=0700,U,size={home}", call)
         self.assertIn(f"MAHL_EXPECT_MEMORY={memory}", call)
         self.assertIn(f"MAHL_EXPECT_CPU_QUOTA={quota}", call)
         self.assertIn(f"MAHL_EXPECT_PIDS={pids}", call)
@@ -891,7 +952,7 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         agent = next(call for call in self.calls() if call[0] == "create")
         proxy = next(call for call in self.calls() if call[0] == "run")
-        self.assert_limits(agent, 8 * 1024**3, 400000, 512, 2 * 1024**3, 256 * 1024**2)
+        self.assert_limits(agent, 8 * 1024**3, 400000, 512, 2 * 1024**3, None)
         self.assert_limits(proxy, 512 * 1024**2, 100000, 128, 128 * 1024**2, 64 * 1024**2)
         self.assert_clean()
 
@@ -901,14 +962,14 @@ class WrapperTests(unittest.TestCase):
                 result = self.run_mahl(mode, online=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 agent = next(call for call in reversed(self.calls()) if call[0] == "create")
-                self.assert_limits(agent, 8 * 1024**3, 400000, 512, 2 * 1024**3, 256 * 1024**2)
+                self.assert_limits(agent, 8 * 1024**3, 400000, 512, 2 * 1024**3, None)
                 self.assertFalse(any(call[0] == "run" for call in self.calls()))
                 self.assert_clean()
 
     def test_resource_overrides_are_role_specific_and_use_binary_units(self):
         result = self.run_mahl(
             online=True, MAHL_MEMORY="12G", MAHL_CPUS="2.125",
-            MAHL_PIDS_LIMIT="321", MAHL_TMP_SIZE="4096k", MAHL_HOME_SIZE="123456",
+            MAHL_PIDS_LIMIT="321", MAHL_TMP_SIZE="4096k",
             MAHL_PROXY_MEMORY="256m", MAHL_PROXY_CPUS="0.25",
             MAHL_PROXY_PIDS_LIMIT="64", MAHL_PROXY_TMP_SIZE="32M",
             MAHL_PROXY_HOME_SIZE="16m",
@@ -916,7 +977,7 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         agent = next(call for call in self.calls() if call[0] == "create")
         proxy = next(call for call in self.calls() if call[0] == "run")
-        self.assert_limits(agent, 12 * 1024**3, 212500, 321, 4096 * 1024, 123456)
+        self.assert_limits(agent, 12 * 1024**3, 212500, 321, 4096 * 1024, None)
         self.assert_limits(proxy, 256 * 1024**2, 25000, 64, 32 * 1024**2, 16 * 1024**2)
         self.assert_clean()
 
@@ -930,6 +991,8 @@ class WrapperTests(unittest.TestCase):
         }
         for prefix in ("MAHL_", "MAHL_PROXY_"):
             for suffix, values in invalid.items():
+                if prefix == "MAHL_" and suffix == "HOME_SIZE":
+                    continue
                 for value in values:
                     name = prefix + suffix
                     with self.subTest(name=name, value=value):

@@ -235,12 +235,35 @@ class ClientTests(unittest.TestCase):
             settings = load_client(path)
         self.assertEqual(settings, plan.client)
         env = {}
-        with patch("mahl_auth.client.subprocess.run") as run:
-            apply_client(settings, env)
+        apply_client(settings, env)
         self.assertEqual(env["GITLAB_TOKEN"], "glpat-mahl_placeholder")
         self.assertNotIn("GH_TOKEN", env)
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args.args[0][:4], ["git", "config", "--global", "--add"])
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        for index, (prefix, target) in enumerate(settings.git_rewrites):
+            self.assertEqual(env[f"GIT_CONFIG_KEY_{index}"], f"url.{target}.insteadOf")
+            self.assertEqual(env[f"GIT_CONFIG_VALUE_{index}"], prefix)
+
+    def test_rewrites_preserve_saved_config_and_do_not_persist_between_runs(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / ".gitconfig"
+            saved = "[user]\n    name = Saved User\n"
+            config.write_text(saved)
+            base_env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1",
+                            GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.email",
+                            GIT_CONFIG_VALUE_0="saved@example.com")
+            for provider in ("github", "gitlab", None, "github"):
+                plan = make_plan({"auth": {provider: {"provider": provider}} if provider else {}})
+                env = dict(base_env)
+                apply_client(plan.client, env)
+                self.assertEqual(config.read_text(), saved)
+                values = subprocess.run(["git", "config", "--list"], env=env,
+                                        check=True, text=True, capture_output=True).stdout
+                self.assertIn("user.name=Saved User", values)
+                self.assertIn("user.email=saved@example.com", values)
+                for host in ("github.com", "gitlab.com"):
+                    key = f"url.https://{host}/.insteadof="
+                    self.assertEqual(values.count(key), 2 if provider and host == provider + ".com" else 0)
+                self.assertEqual(config.read_text(), saved)
 
     def test_rejects_executable_hooks_and_invalid_rewrites(self):
         with tempfile.TemporaryDirectory() as root:

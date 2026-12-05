@@ -1,8 +1,9 @@
 # mahl (mahlstick)
 
 A rootless Podman wrapper for FreeHand or a custom command. It mounts only the
-current project directory at `/work`, keeps FreeHand state in a per-project
-volume, and routes online traffic through a separate authentication proxy.
+current project directory at `/work`, persists the agent home and FreeHand state
+in per-project volumes, and routes online traffic through a separate authentication
+proxy.
 
 ## Requirements
 
@@ -74,7 +75,7 @@ apt-get install -y --no-install-recommends tree unzip
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 
-# Install system-wide defaults, not files under the temporary agent home.
+# Install system-wide defaults so image updates also apply to existing homes.
 cat > /etc/gitconfig <<'EOF'
 [init]
     defaultBranch = main
@@ -100,8 +101,9 @@ ghtkn exec -e GH_TOKEN -- mahl
   build inputs. Use inline configuration (as above) or download public assets in
   the script. The workspace and the host home are not mounted into the build.
 - Install into system paths such as `/usr/local` and `/etc`. `/home/agent` and
-  `/tmp` are replaced with temporary mounts at runtime; `.freehand` has its own
-  persistent volume. Runtime remains unprivileged with a read-only root.
+  `/tmp` are mounted separately at runtime. Home uses a persistent volume; image
+  changes to home files are not copied into an existing volume. `.freehand` keeps
+  its own persistent volume. Runtime remains unprivileged with a read-only root.
 - Customization runs only in the agent target, not the authentication proxy.
   Both images share a source fingerprint, so a script change can also trigger a
   proxy rebuild, but does not run the script there.
@@ -110,8 +112,8 @@ ghtkn exec -e GH_TOKEN -- mahl
   its output become image contents: do not put tokens or other secrets in them.
   Runtime service tokens are not supplied to the setup script.
 
-This makes declared tools and settings available on subsequent runs; it does
-not save arbitrary changes made inside a running container.
+This makes declared system tools and settings available on subsequent runs.
+Runtime changes under `/home/agent` also persist; changes under `/tmp` do not.
 
 ## Environment variables
 
@@ -122,7 +124,8 @@ Set these on the **host** before starting `mahl`.
 | `MAHL_IMAGE` | Agent image tag: `localhost/mahl:local`. |
 | `MAHL_PROXY_IMAGE` | Proxy image tag: `localhost/mahl-proxy:local`. |
 | `MAHL_SETUP_SCRIPT` | Optional trusted host shell script for build-time tools and system settings. |
-| `MAHL_STATE_VOLUME` | Override `mahl-state-<workspace-path-hash>` with a Podman volume name, not a path. |
+| `MAHL_STATE_VOLUME` | FreeHand volume: `mahl-state-<workspace-path-hash>`. Also determines the default home volume name. |
+| `MAHL_HOME_VOLUME` | Agent home volume: `<state-volume>-home`. Must differ from `MAHL_STATE_VOLUME`; both accept Podman volume names, not paths. |
 | `MAHL_LOGIN_PORT` | Login callback port: `1455` (range `1024`–`65534`; the next port is used inside the container for the relay). |
 | `MAHL_AUTH_CONFIG` | Explicit authentication TOML file; replaces the default GitHub configuration. |
 | `GH_TOKEN` | Required for default online GitHub authentication; passed only to the proxy. |
@@ -136,7 +139,7 @@ Set these on the **host** before starting `mahl`.
 | `MAHL_CPUS` | `4` | `MAHL_PROXY_CPUS` | `1` |
 | `MAHL_PIDS_LIMIT` | `512` | `MAHL_PROXY_PIDS_LIMIT` | `128` |
 | `MAHL_TMP_SIZE` | `2g` | `MAHL_PROXY_TMP_SIZE` | `128m` |
-| `MAHL_HOME_SIZE` | `256m` | `MAHL_PROXY_HOME_SIZE` | `64m` |
+| — (persistent volume) | — | `MAHL_PROXY_HOME_SIZE` | `64m` |
 
 ```bash
 MAHL_MEMORY=12g MAHL_CPUS=6 MAHL_PROXY_MEMORY=768m \
@@ -149,7 +152,9 @@ Sizes accept positive integer bytes or binary `k` / `m` / `g` suffixes
 include threads. Empty values, zero, and unlimited settings are rejected.
 
 Limits apply per runtime container, not to builds or disk usage. Swap is disabled;
-tmpfs usage counts toward the memory limit. Login uses agent limits.
+tmpfs usage counts toward the memory limit. Login uses agent limits. Agent home
+is no longer a tmpfs, so `MAHL_HOME_SIZE` is no longer used; home volume disk usage
+is not limited by mahl.
 
 ## Authentication configuration
 
@@ -186,13 +191,23 @@ proxy. Use narrowly scoped tokens and restart `mahl` after refreshing them.
 
 - The project is mounted **read/write**; project secrets are visible to the agent.
   Use a disposable copy when needed. Starting from `/` or your home is rejected.
-- FreeHand settings, login credentials, and sessions persist at
-  `/home/agent/.freehand` in the project volume, separate from host FreeHand state.
-  Model credentials are readable by the agent. Moving the project changes its
-  default volume; use `MAHL_STATE_VOLUME` for a fixed name.
+- The agent's entire HOME (`/home/agent`) persists in a per-project Podman volume,
+  including user settings, caches, and tools installed there. Online, offline,
+  custom-command, and login runs use the same home. The proxy home remains temporary
+  and never mounts these volumes.
+- FreeHand settings, login credentials, and sessions remain in the existing,
+  separate volume at `/home/agent/.freehand`, so upgrading retains existing state
+  without migration. Host FreeHand state is separate; model credentials are readable
+  by the agent. Proxy Git URL rewrites apply only to the current process tree, not
+  to the persistent `.gitconfig`.
+- Moving the project changes both default volume names. Set `MAHL_STATE_VOLUME`
+  to a fixed name to reuse both; `MAHL_HOME_VOLUME` can override the home name
+  independently. Sharing volumes between projects also shares their saved settings
+  and credentials. Home files can affect future runs; use separate volumes for
+  projects with different trust levels.
 - The host home, SSH agent, and host process tree are not exposed. The container
-  root is read-only; the rest of its home and `/tmp` are temporary. Containers share
-  the host kernel: this is not VM-level isolation.
+  root is read-only and `/tmp` is temporary. Containers share the host kernel:
+  this is not VM-level isolation.
 - Containers are removed on normal exit and handled signals; volumes remain.
   After a crash or `SIGKILL`, inspect `podman ps -a` and remove leftover `mahl.*`
   containers with `podman rm -f NAME`.

@@ -6,8 +6,8 @@ usage() {
 Usage: mahl [--build] [--offline | --login] [-- COMMAND [ARG...]]
 
 Run FreeHand (or COMMAND) in the invocation directory using rootless Podman.
-Only that directory is mounted from the host. FreeHand state persists in a
-per-workspace Podman volume; the rest of home is temporary.
+Only that directory is mounted from the host. Agent home and FreeHand state
+persist in separate per-workspace Podman volumes.
 
   --build     Build even if up to date (otherwise build if missing or changed)
   --offline   Disable networking and do not start the authentication proxy
@@ -18,6 +18,7 @@ MAHL_IMAGE selects the local image tag (default: localhost/mahl:local).
 MAHL_PROXY_IMAGE selects the proxy tag (default: localhost/mahl-proxy:local).
 Selected image tags are rebuilt automatically when local build sources change.
 MAHL_STATE_VOLUME overrides the per-workspace FreeHand volume name.
+MAHL_HOME_VOLUME overrides the agent home volume (default: <state-volume>-home).
 MAHL_SETUP_SCRIPT selects a trusted host shell script to customize the agent image.
 It runs as root at build time (including with --offline), not on the host.
 MAHL_LOGIN_PORT overrides the login callback port (default: 1455).
@@ -26,7 +27,7 @@ Resource limits (agent / proxy defaults):
   MAHL_[PROXY_]CPUS       4 / 1
   MAHL_[PROXY_]PIDS_LIMIT 512 / 128 (processes and threads)
   MAHL_[PROXY_]TMP_SIZE   2g / 128m
-  MAHL_[PROXY_]HOME_SIZE  256m / 64m
+  MAHL_PROXY_HOME_SIZE    64m (proxy tmpfs only; agent home is persistent)
 Use MAHL_MEMORY for the agent, MAHL_PROXY_MEMORY for the proxy,
 and the same naming for the other limits. Login uses the agent limits.
 Memory and tmpfs sizes accept positive integers in bytes, or a k/m/g suffix.
@@ -87,8 +88,20 @@ else
     workspace_hash=$(sha256sum <<< "$workspace")
     state_volume=mahl-state-${workspace_hash:0:16}
 fi
-if [[ ! $state_volume =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
-    echo 'MAHL_STATE_VOLUME must be a Podman volume name, not a path.' >&2
+home_volume=${MAHL_HOME_VOLUME:-$state_volume-home}
+for volume_variable in MAHL_STATE_VOLUME MAHL_HOME_VOLUME; do
+    if [[ $volume_variable == MAHL_STATE_VOLUME ]]; then
+        volume_name=$state_volume
+    else
+        volume_name=$home_volume
+    fi
+    if [[ ! $volume_name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+        printf '%s must be a Podman volume name, not a path.\n' "$volume_variable" >&2
+        exit 2
+    fi
+done
+if [[ $home_volume == "$state_volume" ]]; then
+    echo 'MAHL_HOME_VOLUME and MAHL_STATE_VOLUME must name different volumes.' >&2
     exit 2
 fi
 
@@ -191,14 +204,12 @@ read_size() {
 }
 
 resource_options() {
-    local prefix=$1 memory_default=$2 cpu_default=$3 pids_default=$4 tmp_default=$5 home_default=$6
+    local prefix=$1 memory_default=$2 cpu_default=$3 pids_default=$4 tmp_default=$5 home_default=${6:-}
     local name value memory quota pids tmp home whole fraction
     read_size "${prefix}MEMORY" "$memory_default" 6291456
     memory=$parsed_size
     read_size "${prefix}TMP_SIZE" "$tmp_default" 1
     tmp=$parsed_size
-    read_size "${prefix}HOME_SIZE" "$home_default" 1
-    home=$parsed_size
     name=${prefix}CPUS
     if [[ -v $name ]]; then value=${!name}; else value=$cpu_default; fi
     if [[ ! $value =~ ^(0|[1-9][0-9]{0,3})([.]([0-9]{1,3}))?$ ]]; then
@@ -224,14 +235,19 @@ resource_options() {
         --memory "$memory" --memory-swap "$memory"
         --cpu-period 100000 --cpu-quota "$quota" --pids-limit "$pids"
         --tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=$tmp"
-        # Podman 4.x rejects uid=/gid= here; U derives them from --user.
-        --tmpfs "/home/agent:rw,nosuid,nodev,mode=0700,U,size=$home"
         --env "MAHL_EXPECT_MEMORY=$memory"
         --env "MAHL_EXPECT_CPU_QUOTA=$quota"
         --env "MAHL_EXPECT_PIDS=$pids"
     )
+    # Only the proxy has a temporary home; the agent uses a named volume.
+    if [[ -n $home_default ]]; then
+        read_size "${prefix}HOME_SIZE" "$home_default" 1
+        home=$parsed_size
+        # Podman 4.x rejects uid=/gid= here; U derives them from --user.
+        limits+=(--tmpfs "/home/agent:rw,nosuid,nodev,mode=0700,U,size=$home")
+    fi
 }
-resource_options MAHL_ 8g 4 512 2g 256m
+resource_options MAHL_ 8g 4 512 2g
 agent_limits=("${limits[@]}")
 resource_options MAHL_PROXY_ 512m 1 128 128m 64m
 proxy_limits=("${limits[@]}")
@@ -315,6 +331,8 @@ common=(
 )
 options=(
     "${common[@]}" "${agent_limits[@]}" --name "$name-agent" --cidfile "$state/agent.cid"
+    --mount "type=volume,src=$home_volume,dst=/home/agent,U=true"
+    # Keep the existing FreeHand volume so upgrades preserve login and sessions.
     --mount "type=volume,src=$state_volume,dst=/home/agent/.freehand,U=true"
     --group-add keep-groups
     --env "TERM=${TERM:-xterm-256color}"

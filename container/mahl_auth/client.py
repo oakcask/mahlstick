@@ -1,7 +1,6 @@
 """Apply a declarative public plan; never load providers or execute setup scripts."""
 
 import json
-import subprocess
 
 from .model import ClientSettings, ConfigError, ENV_NAME, Origin
 
@@ -32,6 +31,13 @@ def load_client(path):
 
 
 def apply_client(settings, environ):
+    # Home persists across runs. Keep proxy-specific rewrites out of the user's
+    # .gitconfig so they neither accumulate nor survive into offline/later runs.
+    count = int(environ.get("GIT_CONFIG_COUNT", "0"))
     for prefix, target in settings.git_rewrites:
-        subprocess.run(["git", "config", "--global", "--add", f"url.{target}.insteadOf", prefix], check=True)
+        environ[f"GIT_CONFIG_KEY_{count}"] = f"url.{target}.insteadOf"
+        environ[f"GIT_CONFIG_VALUE_{count}"] = prefix
+        count += 1
+    if settings.git_rewrites:
+        environ["GIT_CONFIG_COUNT"] = str(count)
     environ.update(settings.env)

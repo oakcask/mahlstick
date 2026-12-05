@@ -1,4 +1,4 @@
-FROM docker.io/library/python:3.12-slim-bookworm AS base
+FROM docker.io/library/python:3.15.2 AS base
 
 # Add project-specific tools here; the agent runs without package-manager privileges.
 RUN apt-get update \
@@ -11,7 +11,7 @@ RUN groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash agent \
     && mkdir -p /work /home/agent/.freehand \
     && chown agent:agent /work /home/agent/.freehand \
-    && chmod 700 /home/agent/.freehand
+    && chmod 700 /home/agent /home/agent/.freehand
 
 ENV HOME=/home/agent \
     FREEHAND_HOME=/home/agent/.freehand \
