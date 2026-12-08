@@ -8,6 +8,7 @@
   ],
   "internalChecksFilter": "strict",
   "platformAutomerge": false,
+  "platformCommit": "disabled",
   "prCreation": "not-pending",
   "prConcurrentLimit": 1,
   "packageRules": [
