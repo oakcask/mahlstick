@@ -1,0 +1,29 @@
+name: test / images
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/test--images.yaml
+      - Dockerfile
+      - container/**
+  pull_request:
+    paths:
+      - .github/workflows/test--images.yaml
+      - Dockerfile
+      - container/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build proxy image
+        run: docker build --target proxy --tag mahl-proxy:test .
+      - name: Build agent image
+        run: docker build --target agent --tag mahl-agent:test .

@@ -120,7 +120,7 @@ and restart `mahl` with it.
 
 ## Custom tools and settings
 
-Both images use Ubuntu 24.04 LTS with its system Python 3.12. Git is installed
+Both images use Ubuntu 26.04 LTS with its system Python 3.14. Git is installed
 from `ppa:git-core/ppa` for the latest stable release available at build time.
 FreeHand and mitmproxy are installed in `/opt/venv`, which is on `PATH`
 (including `python` and `pip`). Use apt for system packages and pip for
@@ -385,4 +385,5 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 Wrapper tests mock Podman. Proxy adapter/TLS tests require mitmproxy (and curl for
-TLS tests); otherwise they are skipped. Real Podman startup is a separate check.
+TLS tests); otherwise they are skipped. CI builds both images. Real Podman startup
+is a separate check.
